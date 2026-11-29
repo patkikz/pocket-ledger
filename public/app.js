@@ -7,6 +7,7 @@ import { initAccountHandlers } from './js/accounts.js';
 import { initBudgetAndRecurringHandlers, openAddCategoryModal } from './js/budgets.js';
 import { initActivityHandlers, ensureActivityLoaded } from './js/activity.js';
 import { initProfileHandlers } from './js/profile.js';
+import { initOnboardingHandlers } from './js/onboarding.js';
 import { initPinLockHandlers, requirePinIfEnabled } from './js/pin-lock.js';
 import { initRealtimeWakeRefresh } from './js/realtime.js';
 import { initPullToRefresh } from './js/pull-to-refresh.js';
@@ -104,6 +105,7 @@ const featureInitPromise = (async () => {
   initBudgetAndRecurringHandlers();
   initActivityHandlers();
   initProfileHandlers();
+  initOnboardingHandlers();
   initPinLockHandlers();
   initRealtimeWakeRefresh();
   initPullToRefresh();

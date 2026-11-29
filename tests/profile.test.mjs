@@ -321,6 +321,7 @@ test('Frontend Profile dropdown, Account settings view markup, and service worke
   assert.match(html, /id="openProfileBtn"/);
   assert.match(html, /id="confirmOverlay"/);
   assert.match(html, /id="pinLockOverlay"/);
+  assert.match(html, /id="onboardingOverlay"/);
   assert.match(html, /id="pinSettingsForm"/);
   assert.equal(html.includes('id="settingsOverlay"'), false);
   for (const id of ['authPassword', 'currentPasswordInput', 'newPasswordInput', 'confirmPasswordInput']) {
@@ -332,6 +333,7 @@ test('Frontend Profile dropdown, Account settings view markup, and service worke
   assert.match(sw, /'\/js\/modal\.js'/);
   assert.match(sw, /'\/js\/confirm\.js'/);
   assert.match(sw, /'\/js\/pin-lock\.js'/);
+  assert.match(sw, /'\/js\/onboarding\.js'/);
 });
 
 test('SPA routes (/accounts, /activity, /profile, /profile/security) serve index.html for refresh support', async () => {

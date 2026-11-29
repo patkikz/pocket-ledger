@@ -1075,6 +1075,133 @@
     </svg>
   </button>
 
+  <!-- PRELIMINARY ONBOARDING WIZARD (shown when new user has 0 accounts) -->
+  <div id="onboardingOverlay" class="modal-overlay ob-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="obStepTitle">
+    <div class="ob-topbar">
+      <div class="ob-brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"/>
+            <path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/>
+          </svg>
+        </div>
+        <span class="ob-brand-name">PocketLedger</span>
+      </div>
+      <div class="ob-step-pills" aria-hidden="true">
+        <span id="obPill0" class="ob-pill active">1. Profile</span>
+        <span id="obPill1" class="ob-pill">2. Account</span>
+        <span id="obPill2" class="ob-pill">3. Budget</span>
+      </div>
+      <button type="button" class="btn-secondary btn-sm ob-skip-btn" id="obSkipBtn">Skip</button>
+    </div>
+
+    <div class="modal-sheet ob-sheet">
+      <div class="ob-stage">
+        <!-- STEP 1: PERSONALIZE -->
+        <div id="obStep1" class="ob-step">
+          <h2 id="obStepTitle" class="ob-title">Welcome! Let's personalize your space</h2>
+          <p class="ob-sub">Add a display name and pick your badge color.</p>
+
+          <div class="ob-avatar-row">
+            <span id="obPreviewAvatar" class="profile-avatar-lg">PL</span>
+            <input type="text" id="obNameInput" class="input-field" maxlength="60" placeholder="Your name (e.g. Patrick)" />
+          </div>
+
+          <div class="ob-color-row">
+            <span class="field-label">Badge color</span>
+            <div class="color-swatch-grid" id="obColorPicker" role="radiogroup" aria-label="Avatar color">
+              <button type="button" class="color-swatch active" data-color="#6366f1" style="background:#6366f1" aria-label="Indigo"></button>
+              <button type="button" class="color-swatch" data-color="#10b981" style="background:#10b981" aria-label="Emerald"></button>
+              <button type="button" class="color-swatch" data-color="#f59e0b" style="background:#f59e0b" aria-label="Amber"></button>
+              <button type="button" class="color-swatch" data-color="#f43f5e" style="background:#f43f5e" aria-label="Rose"></button>
+              <button type="button" class="color-swatch" data-color="#38bdf8" style="background:#38bdf8" aria-label="Sky"></button>
+              <button type="button" class="color-swatch" data-color="#a855f7" style="background:#a855f7" aria-label="Purple"></button>
+            </div>
+          </div>
+
+          <div class="ob-actions ob-actions-end">
+            <button type="button" class="btn-primary" id="obNext1Btn">Continue →</button>
+          </div>
+        </div>
+
+        <!-- STEP 2: ADD FIRST ACCOUNT -->
+        <div id="obStep2" class="ob-step hidden">
+          <h2 class="ob-title">Add your first wallet or bank</h2>
+          <p class="ob-sub">Choose a type and enter your starting balance.</p>
+
+          <div class="ob-type-grid" id="obPresetStrip">
+            <button type="button" class="ob-type-card selected" data-ob-preset="Cash Wallet|CASH_CHECKING">
+              <span class="ob-type-emoji" aria-hidden="true">💵</span>
+              <span class="ob-type-label">Cash / Bank</span>
+            </button>
+            <button type="button" class="ob-type-card" data-ob-preset="Savings|SAVINGS">
+              <span class="ob-type-emoji" aria-hidden="true">🔒</span>
+              <span class="ob-type-label">Savings</span>
+            </button>
+            <button type="button" class="ob-type-card" data-ob-preset="Credit Card|CREDIT_CARD">
+              <span class="ob-type-emoji" aria-hidden="true">💳</span>
+              <span class="ob-type-label">Credit Card</span>
+            </button>
+          </div>
+
+          <div class="ob-grid-2">
+            <div class="field-group">
+              <label for="obAccNameInput" class="field-label">Account Name</label>
+              <input type="text" id="obAccNameInput" class="input-field" value="Cash Wallet" required />
+            </div>
+            <div class="field-group">
+              <label for="obAccBalInput" class="field-label">Starting Balance</label>
+              <input type="number" step="0.01" id="obAccBalInput" class="input-field" value="0.00" />
+            </div>
+          </div>
+
+          <div class="ob-actions">
+            <button type="button" class="btn-secondary" id="obBack2Btn">← Back</button>
+            <button type="button" class="btn-primary" id="obNext2Btn">Continue →</button>
+          </div>
+        </div>
+
+        <!-- STEP 3: BUDGET PREFERENCES -->
+        <div id="obStep3" class="ob-step hidden">
+          <h2 class="ob-title">Currency &amp; reset cycle</h2>
+          <p class="ob-sub">Set when your monthly budgets reset.</p>
+
+          <div class="ob-grid-2">
+            <div class="field-group">
+              <label for="obCurrencySelect" class="field-label">Home Currency</label>
+              <select id="obCurrencySelect" class="input-field">
+                <option value="USD">USD ($)</option>
+                <option value="PHP">PHP (₱)</option>
+                <option value="EUR">EUR (€)</option>
+                <option value="GBP">GBP (£)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="obCycleDaySelect" class="field-label">Reset Day</label>
+              <select id="obCycleDaySelect" class="input-field">
+                <option value="1">1st of month</option>
+                <option value="5">5th of month</option>
+                <option value="10">10th of month</option>
+                <option value="15">15th (Mid-month)</option>
+                <option value="25">25th of month</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="ob-summary-pill">
+            <span>First account ready</span>
+            <strong id="obSummaryText">Cash Wallet · $0.00</strong>
+          </div>
+
+          <div class="ob-actions">
+            <button type="button" class="btn-secondary" id="obBack3Btn">← Back</button>
+            <button type="button" class="btn-primary ob-finish-btn" id="obFinishBtn">Go to Dashboard ✓</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- APP PIN LOCK OVERLAY -->
   <div id="pinLockOverlay" class="pin-lock-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="pinLockTitle">
     <div class="pin-lock-card">

@@ -1,5 +1,6 @@
 import { state, formatMoney, showToast, apiFetch, handleActionError } from './state.js';
 import { renderProfile } from './profile.js';
+import { maybeShowOnboarding } from './onboarding.js';
 
 let onActivityInvalidate = null;
 
@@ -93,6 +94,7 @@ export function renderAll() {
   document.getElementById('csvExportLink').href = '/api/export.csv';
 
   document.getElementById('emptyAccountCallout').classList.toggle('hidden', d.accounts.length > 0);
+  maybeShowOnboarding(d.user, d.accounts);
 
   document.getElementById('kpiSafeToSpend').textContent = formatMoney(d.safeToSpendMinor);
   document.getElementById('kpiSafeSub').textContent =
