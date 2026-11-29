@@ -18,6 +18,11 @@ try {
   applyTheme('system');
 }
 
+// Prevent pinch-zoom on iOS Safari / standalone PWA
+['gesturestart', 'gesturechange', 'gestureend'].forEach((evt) => {
+  document.addEventListener(evt, (e) => e.preventDefault(), { passive: false });
+});
+
 // Global Navigation & Modal Chrome
 async function navigateHomeWithBootLoader() {
   showBootLoader();

@@ -69,6 +69,7 @@ html {
   -webkit-tap-highlight-color: transparent;
   -webkit-text-size-adjust: 100%;
   overscroll-behavior: none;
+  touch-action: pan-x pan-y;
   color-scheme: dark;
 }
 
@@ -78,6 +79,7 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
   min-height: 100dvh;
   line-height: 1.5;
+  touch-action: pan-x pan-y;
   -webkit-font-smoothing: antialiased;
 }
 
