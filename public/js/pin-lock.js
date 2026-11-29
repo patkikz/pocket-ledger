@@ -56,9 +56,12 @@ export function isStandalonePwa() {
 function renderDots() {
   const dotsEl = document.getElementById('pinDots');
   if (!dotsEl) return;
-  dotsEl.innerHTML = Array.from({ length: 4 })
-    .map((_, idx) => `<span class="pin-dot ${idx < enteredPin.length ? 'filled' : ''}"></span>`)
-    .join('');
+  if (dotsEl.children.length !== 4) {
+    dotsEl.innerHTML = '<span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span>';
+  }
+  for (let i = 0; i < 4; i += 1) {
+    dotsEl.children[i].classList.toggle('filled', i < enteredPin.length);
+  }
 }
 
 function triggerDotShake() {
@@ -155,9 +158,10 @@ export function initPinLockHandlers() {
   const overlay = document.getElementById('pinLockOverlay');
   if (!overlay) return;
 
-  overlay.addEventListener('click', (e) => {
+  overlay.addEventListener('pointerdown', (e) => {
     const keyBtn = e.target.closest('[data-pin-key]');
-    if (!keyBtn) return;
+    if (!keyBtn || keyBtn.disabled) return;
+    e.preventDefault();
     const key = keyBtn.dataset.pinKey;
     setPinError('');
     if (key === 'clear') {
