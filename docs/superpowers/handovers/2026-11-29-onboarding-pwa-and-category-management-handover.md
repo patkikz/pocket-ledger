@@ -13,12 +13,15 @@
 
 ### 3. Category Management, Swipe-Left Actions & Custom Ordering
 - **Commit `3df1a60`**: Added soft-archive category deletion (`is_archived` on `categories`, `DELETE /api/categories/:id`, mobile swipe-left trash reveal, desktop trash button, and warning `confirmDialog`).
-- **Pending commit (this handover)**:
+- **Commit `82b51cf`**:
   - **Restore Archived Categories**: `getCycleDashboard` in `src/ledger.mjs` and `src/ledger-pg.mjs` returns `archivedCategories`; `public/js/dashboard.js` and `public/js/budgets.js` render a collapsible **Archived categories (N)** bar with **Restore** buttons (`PATCH /api/categories/:id` `{ isArchived: false }`).
   - **Immediate Delete UI Sync**: `public/js/budgets.js` updates `state.dashboard.categories` and calls `renderAll()` immediately on `DELETE /api/categories/:id` success before `fetchDashboard()` syncs.
   - **Shared Swipe-Left Gesture**: Extracted `public/js/swipe.js` (`attachSwipeLeft`) and applied swipe-left trash/undo actions to **Recurring Bills** (`#recurringList`) and **Activity Transactions** (`#fullTxList`).
   - **Category Color Picker & Custom Order**: Added `sort_order` + `PATCH /api/categories/reorder` in `src/ledger.mjs`, `src/ledger-pg.mjs`, and `src/server.mjs`; added a 7-color badge swatch picker in `#categoryModalOverlay` and a **Reorder / Done** (`↑` / `↓`) mode in Monthly Budgets.
   - **Service Worker**: Added `/js/swipe.js` to `SHELL_ASSETS` and bumped `CACHE_NAME` to `'pocketledger-shell-v18'` in `public/sw.js`.
+- **Commit `1346039`**:
+  - **Postgres Reorder Fix**: Fixed `reorderCategories` in `src/ledger-pg.mjs` to use `queryOne`, `query`, and `queryAll` directly inside `runInTransaction(async () => { ... })` (fixing `txQuery is not a function`).
+  - **Mobile Activity Cleanup**: Hid the redundant inline `.tx-actions [data-void-tx]` (**Undo**) button on mobile (`<= 680px`) in `public/styles.css` since the swipe-left slider handles it, and bumped `CACHE_NAME` to `'pocketledger-shell-v19'` in `public/sw.js`.
 
 ## Verification
 - `npm test`: **58/58 tests passed** (`0` failed, `0` skipped), including new assertions in `tests/edit-and-insights.test.mjs` for `DELETE /api/categories/:id`, `archivedCategories`, restoring + updating color, and `PATCH /api/categories/reorder`.
