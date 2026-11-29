@@ -680,7 +680,19 @@ export function createAppHandler({
               monthlyCapMinor: body.monthlyCapMinor !== undefined
                 ? (body.monthlyCapMinor !== null ? Number(body.monthlyCapMinor) : null)
                 : undefined,
+              isArchived: body.isArchived,
             });
+            notifyUser(userId, 'category_updated');
+            return replyJson(200, { category });
+          } catch (err) {
+            const status = /access denied|not found/i.test(err.message) ? 403 : 400;
+            return replyJson(status, { error: err.message });
+          }
+        }
+        if (req.method === 'DELETE' && catPatchMatch) {
+          const categoryId = catPatchMatch[1];
+          try {
+            const category = await ledger.updateCategory(userId, categoryId, { isArchived: true });
             notifyUser(userId, 'category_updated');
             return replyJson(200, { category });
           } catch (err) {

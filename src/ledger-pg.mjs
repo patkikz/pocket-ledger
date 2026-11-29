@@ -209,6 +209,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
         icon TEXT NOT NULL DEFAULT 'tag',
         color TEXT NOT NULL DEFAULT '#6366f1',
         usage_count INTEGER NOT NULL DEFAULT 0,
+        is_archived BOOLEAN NOT NULL DEFAULT FALSE,
         created_at TEXT NOT NULL
       )`,
       `CREATE TABLE IF NOT EXISTS recurring_rules (
@@ -280,6 +281,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'system'`,
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS default_account_id TEXT`,
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_hash TEXT`,
+      `ALTER TABLE categories ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT FALSE`,
     ];
 
     const hasEmailVerifiedCol = await queryOne(
@@ -913,6 +915,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       icon: row.icon,
       color: row.color,
       usageCount: Number(row.usage_count),
+      isArchived: Boolean(row.is_archived),
       createdAt: row.created_at,
     };
   }
@@ -947,7 +950,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     return getCategory(userId, categoryId);
   }
 
-  async function updateCategory(userId, categoryId, { name, monthlyCapMinor } = {}) {
+  async function updateCategory(userId, categoryId, { name, monthlyCapMinor, isArchived } = {}) {
     const cat = await getCategory(userId, categoryId);
     const nextName = name !== undefined ? String(name).trim() : cat.name;
     if (!nextName) throw new TypeError('Category name cannot be empty');
@@ -956,9 +959,10 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       if (monthlyCapMinor !== null) assertPositiveIntegerMinor(monthlyCapMinor, 'monthlyCapMinor');
       nextCap = cat.kind === 'INCOME' ? null : monthlyCapMinor;
     }
+    const nextArchived = isArchived !== undefined ? Boolean(isArchived) : Boolean(cat.isArchived);
     await query(`
-      UPDATE categories SET name = $1, monthly_cap_minor = $2 WHERE id = $3 AND user_id = $4
-    `, [nextName, nextCap, categoryId, userId]);
+      UPDATE categories SET name = $1, monthly_cap_minor = $2, is_archived = $3 WHERE id = $4 AND user_id = $5
+    `, [nextName, nextCap, nextArchived, categoryId, userId]);
     return getCategory(userId, categoryId);
   }
 
@@ -1442,7 +1446,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     }
 
     const rawCategories = await queryAll(`
-      SELECT * FROM categories WHERE user_id = $1 ORDER BY usage_count DESC, name ASC
+      SELECT * FROM categories WHERE user_id = $1 AND is_archived = FALSE ORDER BY usage_count DESC, name ASC
     `, [userId]);
 
     let totalMonthlyCapMinor = 0;

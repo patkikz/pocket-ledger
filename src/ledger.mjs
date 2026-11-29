@@ -125,6 +125,7 @@ export function createLedgerDb(dbPath = ':memory:') {
       icon TEXT NOT NULL DEFAULT 'tag',
       color TEXT NOT NULL DEFAULT '#6366f1',
       usage_count INTEGER NOT NULL DEFAULT 0,
+      is_archived INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
 
@@ -233,6 +234,11 @@ export function createLedgerDb(dbPath = ':memory:') {
   }
   if (!userColumns.some((col) => col.name === 'pin_hash')) {
     db.exec(`ALTER TABLE users ADD COLUMN pin_hash TEXT`);
+  }
+
+  const categoryColumns = db.prepare(`PRAGMA table_info(categories)`).all();
+  if (!categoryColumns.some((col) => col.name === 'is_archived')) {
+    db.exec(`ALTER TABLE categories ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0`);
   }
 
   let txDepth = 0;
@@ -954,6 +960,7 @@ export function createLedgerDb(dbPath = ':memory:') {
       icon: row.icon,
       color: row.color,
       usageCount: Number(row.usage_count),
+      isArchived: Boolean(row.is_archived),
       createdAt: row.created_at,
     };
   }
@@ -969,7 +976,7 @@ export function createLedgerDb(dbPath = ':memory:') {
     return getCategory(userId, categoryId);
   }
 
-  function updateCategory(userId, categoryId, { name, monthlyCapMinor } = {}) {
+  function updateCategory(userId, categoryId, { name, monthlyCapMinor, isArchived } = {}) {
     const cat = getCategory(userId, categoryId);
     const nextName = name !== undefined ? String(name).trim() : cat.name;
     if (!nextName) {
@@ -982,9 +989,10 @@ export function createLedgerDb(dbPath = ':memory:') {
       }
       nextCap = cat.kind === 'INCOME' ? null : monthlyCapMinor;
     }
+    const nextArchived = isArchived !== undefined ? (isArchived ? 1 : 0) : (cat.isArchived ? 1 : 0);
     db.prepare(`
-      UPDATE categories SET name = ?, monthly_cap_minor = ? WHERE id = ? AND user_id = ?
-    `).run(nextName, nextCap, categoryId, userId);
+      UPDATE categories SET name = ?, monthly_cap_minor = ?, is_archived = ? WHERE id = ? AND user_id = ?
+    `).run(nextName, nextCap, nextArchived, categoryId, userId);
     return getCategory(userId, categoryId);
   }
 
@@ -1568,7 +1576,7 @@ export function createLedgerDb(dbPath = ':memory:') {
 
     const rawCategories = db.prepare(`
       SELECT * FROM categories
-      WHERE user_id = ?
+      WHERE user_id = ? AND is_archived = 0
       ORDER BY usage_count DESC, name ASC
     `).all(userId);
 

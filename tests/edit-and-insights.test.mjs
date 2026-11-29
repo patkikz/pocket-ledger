@@ -241,4 +241,29 @@ test('HTTP PATCH endpoints enforce session auth + tenant isolation for transacti
   });
   assert.equal(patchAcc.status, 200);
   assert.equal(patchAcc.json().account.name, 'Pocket Cash');
+
+  // Tenant B cannot DELETE Tenant A's category
+  const crossDelCat = await invokeHandler(handler, {
+    method: 'DELETE',
+    url: `/api/categories/${catId}`,
+    headers: { cookie: cookieB },
+  });
+  assert.equal(crossDelCat.status, 403);
+
+  // Tenant A can DELETE (archive) their own category while preserving past transactions
+  const delCat = await invokeHandler(handler, {
+    method: 'DELETE',
+    url: `/api/categories/${catId}`,
+    headers: { cookie: cookieA },
+  });
+  assert.equal(delCat.status, 200);
+  assert.equal(delCat.json().category.isArchived, true);
+
+  const dashAfterDel = await invokeHandler(handler, {
+    method: 'GET',
+    url: '/api/dashboard',
+    headers: { cookie: cookieA },
+  });
+  assert.equal(dashAfterDel.status, 200);
+  assert.equal(dashAfterDel.json().categories.some((c) => c.id === catId), false);
 });

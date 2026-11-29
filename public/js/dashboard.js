@@ -164,17 +164,28 @@ export function renderAll() {
           trendHtml = `<div class="budget-trend up">↑ ${formatMoney(c.deltaMinor)} vs last cycle</div>`;
         }
       }
-      return `<button type="button" class="budget-card budget-card-btn" data-edit-cat="${c.id}" data-cat-name="${c.name}" data-cat-cap="${cap}">
-        <div class="budget-top">
-          <span class="budget-name">${c.name}</span>
-          <span class="budget-remaining ${isOver ? 'over' : ''}">${remLabel}</span>
+      const trashIconMobile = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>`;
+      const trashIconDesktop = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>`;
+      return `<div class="swipe-row" data-cat-row="${c.id}">
+        <button type="button" class="swipe-delete-action" data-delete-cat="${c.id}" data-cat-name="${c.name}" aria-label="Delete ${c.name}">
+          ${trashIconMobile}
+          <span>Delete</span>
+        </button>
+        <div class="budget-card budget-card-btn swipe-card-fg" role="button" tabindex="0" data-edit-cat="${c.id}" data-cat-name="${c.name}" data-cat-cap="${cap}">
+          <div class="budget-top">
+            <span class="budget-name">${c.name}</span>
+            <div class="budget-top-right">
+              <span class="budget-remaining ${isOver ? 'over' : ''}">${remLabel}</span>
+              <button type="button" class="budget-delete-btn" data-delete-cat="${c.id}" data-cat-name="${c.name}" aria-label="Delete ${c.name}" title="Delete category">${trashIconDesktop}</button>
+            </div>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" style="background:${barColor};transform:scaleX(${ratio});"></div>
+          </div>
+          <div class="budget-meta">${formatMoney(c.netSpentMinor)} spent of ${formatMoney(cap)} · Tap to edit</div>
+          ${trendHtml}
         </div>
-        <div class="progress-track">
-          <div class="progress-fill" style="background:${barColor};transform:scaleX(${ratio});"></div>
-        </div>
-        <div class="budget-meta">${formatMoney(c.netSpentMinor)} spent of ${formatMoney(cap)} · Tap to edit</div>
-        ${trendHtml}
-      </button>`;
+      </div>`;
     })
     .join('');
 
