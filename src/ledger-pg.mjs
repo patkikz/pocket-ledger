@@ -982,19 +982,19 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     if (!Array.isArray(orderedIds) || orderedIds.length === 0) {
       throw new TypeError('orderedIds must be a non-empty array');
     }
-    return runInTransaction(async (txQuery) => {
+    return runInTransaction(async () => {
       for (let idx = 0; idx < orderedIds.length; idx += 1) {
         const id = String(orderedIds[idx]);
-        const owned = await txQuery(`SELECT id FROM categories WHERE id = $1 AND user_id = $2`, [id, userId]);
-        if (!owned.rows[0]) {
+        const owned = await queryOne(`SELECT id FROM categories WHERE id = $1 AND user_id = $2`, [id, userId]);
+        if (!owned) {
           throw new Error(`Category not found or access denied for tenant ${userId}`);
         }
-        await txQuery(`UPDATE categories SET sort_order = $1 WHERE id = $2 AND user_id = $3`, [idx + 1, id, userId]);
+        await query(`UPDATE categories SET sort_order = $1 WHERE id = $2 AND user_id = $3`, [idx + 1, id, userId]);
       }
-      const res = await txQuery(`
+      const rows = await queryAll(`
         SELECT id, name, sort_order FROM categories WHERE user_id = $1 AND is_archived = FALSE ORDER BY sort_order ASC, usage_count DESC, name ASC
       `, [userId]);
-      return res.rows.map((row) => ({
+      return rows.map((row) => ({
         id: row.id,
         name: row.name,
         sortOrder: Number(row.sort_order ?? 999999),

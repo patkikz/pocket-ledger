@@ -895,7 +895,8 @@ button:disabled {
 }
 
 @media (max-width: 680px) {
-  .budget-delete-btn {
+  .budget-delete-btn,
+  .tx-actions [data-void-tx] {
     display: none;
   }
 }
