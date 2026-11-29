@@ -125,6 +125,7 @@ export function createLedgerDb(dbPath = ':memory:') {
       icon TEXT NOT NULL DEFAULT 'tag',
       color TEXT NOT NULL DEFAULT '#6366f1',
       usage_count INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 999999,
       is_archived INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
@@ -239,6 +240,9 @@ export function createLedgerDb(dbPath = ':memory:') {
   const categoryColumns = db.prepare(`PRAGMA table_info(categories)`).all();
   if (!categoryColumns.some((col) => col.name === 'is_archived')) {
     db.exec(`ALTER TABLE categories ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!categoryColumns.some((col) => col.name === 'sort_order')) {
+    db.exec(`ALTER TABLE categories ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 999999`);
   }
 
   let txDepth = 0;
@@ -960,6 +964,7 @@ export function createLedgerDb(dbPath = ':memory:') {
       icon: row.icon,
       color: row.color,
       usageCount: Number(row.usage_count),
+      sortOrder: Number(row.sort_order ?? 999999),
       isArchived: Boolean(row.is_archived),
       createdAt: row.created_at,
     };
@@ -976,7 +981,7 @@ export function createLedgerDb(dbPath = ':memory:') {
     return getCategory(userId, categoryId);
   }
 
-  function updateCategory(userId, categoryId, { name, monthlyCapMinor, isArchived } = {}) {
+  function updateCategory(userId, categoryId, { name, monthlyCapMinor, color, isArchived, sortOrder } = {}) {
     const cat = getCategory(userId, categoryId);
     const nextName = name !== undefined ? String(name).trim() : cat.name;
     if (!nextName) {
@@ -989,11 +994,40 @@ export function createLedgerDb(dbPath = ':memory:') {
       }
       nextCap = cat.kind === 'INCOME' ? null : monthlyCapMinor;
     }
+    let nextColor = cat.color;
+    if (color !== undefined) {
+      const c = String(color).trim();
+      if (!/^#[0-9a-fA-F]{6}$/.test(c)) {
+        throw new TypeError('Category color must be a 6-digit hex code');
+      }
+      nextColor = c;
+    }
+    const nextSortOrder = sortOrder !== undefined ? Number(sortOrder) : cat.sortOrder;
     const nextArchived = isArchived !== undefined ? (isArchived ? 1 : 0) : (cat.isArchived ? 1 : 0);
     db.prepare(`
-      UPDATE categories SET name = ?, monthly_cap_minor = ?, is_archived = ? WHERE id = ? AND user_id = ?
-    `).run(nextName, nextCap, nextArchived, categoryId, userId);
+      UPDATE categories SET name = ?, monthly_cap_minor = ?, color = ?, sort_order = ?, is_archived = ? WHERE id = ? AND user_id = ?
+    `).run(nextName, nextCap, nextColor, nextSortOrder, nextArchived, categoryId, userId);
     return getCategory(userId, categoryId);
+  }
+
+  function reorderCategories(userId, orderedIds) {
+    if (!Array.isArray(orderedIds) || orderedIds.length === 0) {
+      throw new TypeError('orderedIds must be a non-empty array');
+    }
+    return runInTransaction(() => {
+      const stmt = db.prepare(`UPDATE categories SET sort_order = ? WHERE id = ? AND user_id = ?`);
+      orderedIds.forEach((id, idx) => {
+        requireOwnedCategory(userId, String(id));
+        stmt.run(idx + 1, String(id), userId);
+      });
+      return db.prepare(`
+        SELECT * FROM categories WHERE user_id = ? AND is_archived = 0 ORDER BY sort_order ASC, usage_count DESC, name ASC
+      `).all(userId).map((row) => ({
+        id: row.id,
+        name: row.name,
+        sortOrder: Number(row.sort_order ?? 999999),
+      }));
+    });
   }
 
   function recordTransaction(userId, {
@@ -1577,8 +1611,22 @@ export function createLedgerDb(dbPath = ':memory:') {
     const rawCategories = db.prepare(`
       SELECT * FROM categories
       WHERE user_id = ? AND is_archived = 0
-      ORDER BY usage_count DESC, name ASC
+      ORDER BY sort_order ASC, usage_count DESC, name ASC
     `).all(userId);
+
+    const archivedCategories = db.prepare(`
+      SELECT * FROM categories
+      WHERE user_id = ? AND is_archived = 1
+      ORDER BY name ASC
+    `).all(userId).map((c) => ({
+      id: c.id,
+      name: c.name,
+      kind: c.kind,
+      icon: c.icon,
+      color: c.color,
+      monthlyCapMinor: c.monthly_cap_minor !== null ? Number(c.monthly_cap_minor) : null,
+      isArchived: true,
+    }));
 
     let totalMonthlyCapMinor = 0;
     const categories = rawCategories.map((c) => {
@@ -1702,6 +1750,7 @@ export function createLedgerDb(dbPath = ':memory:') {
       },
       accounts,
       categories,
+      archivedCategories,
       dueRecurringRules,
       recentTransactions,
     };
@@ -1864,6 +1913,7 @@ export function createLedgerDb(dbPath = ':memory:') {
     getCategory,
     updateCategoryCap,
     updateCategory,
+    reorderCategories,
     recordTransaction,
     getTransaction,
     updateTransaction,

@@ -460,9 +460,13 @@
       <div class="section-block">
         <div class="section-header">
           <h2 class="section-title">Monthly Budgets</h2>
-          <button type="button" class="text-link" id="openAddCategoryBtn">+ Add category</button>
+          <div class="section-actions">
+            <button type="button" class="text-link" id="toggleCatReorderBtn">Reorder</button>
+            <button type="button" class="text-link" id="openAddCategoryBtn">+ Add category</button>
+          </div>
         </div>
         <div class="budget-grid" id="categoryCapsGrid"></div>
+        <div id="archivedCategoriesWrap" class="archived-cats-wrap hidden"></div>
       </div>
 
       <!-- Recent Activity Preview -->
@@ -946,6 +950,19 @@
         <div class="field-group" id="newCatCapGroup">
           <label for="newCatCap" class="field-label">Monthly Spending Limit</label>
           <input type="number" step="0.01" min="1" id="newCatCap" class="input-field" placeholder="e.g. 300.00" inputmode="decimal" required />
+        </div>
+        <div class="field-group" id="newCatColorGroup">
+          <span class="field-label">Badge Color</span>
+          <input type="hidden" id="newCatColor" value="#6366f1" />
+          <div class="color-swatch-row" id="catColorSwatches" role="radiogroup" aria-label="Category color">
+            <button type="button" class="color-swatch selected" data-cat-swatch="#6366f1" style="background:#6366f1;" aria-label="Indigo" aria-checked="true"></button>
+            <button type="button" class="color-swatch" data-cat-swatch="#10b981" style="background:#10b981;" aria-label="Emerald" aria-checked="false"></button>
+            <button type="button" class="color-swatch" data-cat-swatch="#f59e0b" style="background:#f59e0b;" aria-label="Amber" aria-checked="false"></button>
+            <button type="button" class="color-swatch" data-cat-swatch="#f43f5e" style="background:#f43f5e;" aria-label="Rose" aria-checked="false"></button>
+            <button type="button" class="color-swatch" data-cat-swatch="#0ea5e9" style="background:#0ea5e9;" aria-label="Sky" aria-checked="false"></button>
+            <button type="button" class="color-swatch" data-cat-swatch="#8b5cf6" style="background:#8b5cf6;" aria-label="Violet" aria-checked="false"></button>
+            <button type="button" class="color-swatch" data-cat-swatch="#14b8a6" style="background:#14b8a6;" aria-label="Teal" aria-checked="false"></button>
+          </div>
         </div>
         <button type="submit" class="submit-btn" id="saveCategoryBtn">Save Category</button>
       </form>

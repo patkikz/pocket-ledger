@@ -7,8 +7,20 @@ import {
   handleActionError,
   readErrorMessage,
 } from './state.js';
-import { fetchDashboard } from './dashboard.js';
+import { fetchDashboard, renderAll } from './dashboard.js';
 import { confirmDialog } from './confirm.js';
+import { attachSwipeLeft } from './swipe.js';
+
+function setCategorySwatchColor(color) {
+  const next = color || '#6366f1';
+  const input = document.getElementById('newCatColor');
+  if (input) input.value = next;
+  document.querySelectorAll('#catColorSwatches [data-cat-swatch]').forEach((btn) => {
+    const active = btn.dataset.catSwatch.toLowerCase() === next.toLowerCase();
+    btn.classList.toggle('selected', active);
+    btn.setAttribute('aria-checked', String(active));
+  });
+}
 
 function syncCategoryModalFields() {
   const isIncome = document.getElementById('newCatKind').value === 'INCOME' && !document.getElementById('editCategoryId').value;
@@ -25,6 +37,7 @@ export function openAddCategoryModal(defaultKind = 'EXPENSE') {
   document.getElementById('newCatName').required = true;
   document.getElementById('newCatName').value = '';
   document.getElementById('newCatCap').value = '';
+  setCategorySwatchColor(defaultKind === 'INCOME' ? '#14b8a6' : '#6366f1');
   syncCategoryModalFields();
   openModal('categoryModalOverlay');
 }
@@ -45,74 +58,87 @@ export function initBudgetAndRecurringHandlers() {
   document.getElementById('newCatKind').addEventListener('change', syncCategoryModalFields);
 
   const capsGrid = document.getElementById('categoryCapsGrid');
+  attachSwipeLeft(capsGrid);
 
-  // Mobile swipe-left gesture on category cards
-  let swipeState = null;
-  let suppressNextCardClick = false;
+  document.getElementById('catColorSwatches')?.addEventListener('click', (e) => {
+    const swatch = e.target.closest('[data-cat-swatch]');
+    if (swatch) setCategorySwatchColor(swatch.dataset.catSwatch);
+  });
 
-  capsGrid.addEventListener('touchstart', (e) => {
-    if (e.touches.length !== 1) return;
-    const row = e.target.closest('.swipe-row');
-    if (!row || e.target.closest('[data-delete-cat]')) return;
-    const fg = row.querySelector('.swipe-card-fg');
-    if (!fg) return;
-    const touch = e.touches[0];
-    swipeState = {
-      row,
-      fg,
-      startX: touch.clientX,
-      startY: touch.clientY,
-      baseOffset: row.classList.contains('is-open') ? -76 : 0,
-      currentX: row.classList.contains('is-open') ? -76 : 0,
-      active: false,
-      aborted: false,
-    };
-  }, { passive: true });
+  document.getElementById('toggleCatReorderBtn')?.addEventListener('click', () => {
+    const next = !capsGrid.classList.contains('is-reordering');
+    capsGrid.classList.toggle('is-reordering', next);
+    const btn = document.getElementById('toggleCatReorderBtn');
+    if (btn) btn.textContent = next ? 'Done' : 'Reorder';
+  });
 
-  capsGrid.addEventListener('touchmove', (e) => {
-    if (!swipeState || swipeState.aborted || e.touches.length !== 1) return;
-    const touch = e.touches[0];
-    const dx = touch.clientX - swipeState.startX;
-    const dy = touch.clientY - swipeState.startY;
-    if (!swipeState.active) {
-      if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 8) {
-        swipeState.aborted = true;
-        return;
-      }
-      if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
-        swipeState.active = true;
-        swipeState.fg.classList.add('dragging');
-      } else {
-        return;
-      }
+  document.getElementById('archivedCategoriesWrap')?.addEventListener('click', async (e) => {
+    const toggleBtn = e.target.closest('#toggleArchivedCatsBtn');
+    if (toggleBtn) {
+      const wrap = document.getElementById('archivedCategoriesWrap');
+      const list = document.getElementById('archivedCatsList');
+      const open = wrap.dataset.open !== '1';
+      wrap.dataset.open = open ? '1' : '0';
+      list?.classList.toggle('hidden', !open);
+      toggleBtn.setAttribute('aria-expanded', String(open));
+      const chev = toggleBtn.querySelector('.archived-chevron');
+      if (chev) chev.textContent = open ? '▴' : '▾';
+      return;
     }
-    const nextX = Math.max(-88, Math.min(0, swipeState.baseOffset + dx));
-    swipeState.currentX = nextX;
-    swipeState.row.classList.toggle('is-swiping', nextX < -4);
-    swipeState.fg.style.transform = `translateX(${nextX}px)`;
-  }, { passive: true });
 
-  function finishSwipe() {
-    if (!swipeState) return;
-    const { row, fg, active, currentX } = swipeState;
-    swipeState = null;
-    if (!active) return;
-    suppressNextCardClick = true;
-    setTimeout(() => { suppressNextCardClick = false; }, 250);
-    row.classList.remove('is-swiping');
-    fg.classList.remove('dragging');
-    fg.style.transform = '';
-    const shouldOpen = currentX <= -36;
-    capsGrid.querySelectorAll('.swipe-row.is-open').forEach((other) => {
-      if (other !== row) other.classList.remove('is-open');
-    });
-    row.classList.toggle('is-open', shouldOpen);
-  }
-
-  capsGrid.addEventListener('touchend', finishSwipe, { passive: true });
-  capsGrid.addEventListener('touchcancel', finishSwipe, { passive: true });
+    const restoreBtn = e.target.closest('[data-restore-cat]');
+    if (!restoreBtn) return;
+    const catId = restoreBtn.dataset.restoreCat;
+    const catName = restoreBtn.dataset.catName || 'category';
+    try {
+      const res = await apiFetch(`/api/categories/${catId}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ isArchived: false }),
+      });
+      if (!res.ok) {
+        showToast(await readErrorMessage(res, 'Could not restore category.'), true);
+        return;
+      }
+      showToast(`Restored "${catName}".`);
+      await fetchDashboard();
+    } catch (err) {
+      handleActionError(err, 'Could not restore category.');
+    }
+  });
 
   capsGrid.addEventListener('click', async (e) => {
+    const moveBtn = e.target.closest('[data-move-cat]');
+    if (moveBtn) {
+      e.stopPropagation();
+      const catId = moveBtn.dataset.catId;
+      const dir = moveBtn.dataset.moveCat;
+      const expenseCats = (state.dashboard?.categories || []).filter((c) => c.kind === 'EXPENSE');
+      const idx = expenseCats.findIndex((c) => c.id === catId);
+      const targetIdx = dir === 'up' ? idx - 1 : idx + 1;
+      if (idx < 0 || targetIdx < 0 || targetIdx >= expenseCats.length) return;
+      const reordered = expenseCats.map((c) => c.id);
+      [reordered[idx], reordered[targetIdx]] = [reordered[targetIdx], reordered[idx]];
+      const nonExpenseIds = (state.dashboard?.categories || [])
+        .filter((c) => c.kind !== 'EXPENSE')
+        .map((c) => c.id);
+      try {
+        const res = await apiFetch('/api/categories/reorder', {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ orderedIds: [...reordered, ...nonExpenseIds] }),
+        });
+        if (!res.ok) {
+          showToast(await readErrorMessage(res, 'Could not reorder categories.'), true);
+          return;
+        }
+        await fetchDashboard();
+      } catch (err) {
+        handleActionError(err, 'Could not reorder categories.');
+      }
+      return;
+    }
+
     const deleteBtn = e.target.closest('[data-delete-cat]');
     if (deleteBtn) {
       e.stopPropagation();
@@ -135,6 +161,17 @@ export function initBudgetAndRecurringHandlers() {
         if (state.selectedCategoryId === catId) {
           state.selectedCategoryId = null;
         }
+        if (state.dashboard?.categories) {
+          const target = state.dashboard.categories.find((c) => c.id === catId);
+          state.dashboard.categories = state.dashboard.categories.filter((c) => c.id !== catId);
+          if (target) {
+            state.dashboard.archivedCategories = [
+              ...(state.dashboard.archivedCategories || []),
+              { ...target, isArchived: true },
+            ];
+          }
+          renderAll();
+        }
         showToast(`Deleted "${catName}".`);
         await fetchDashboard();
       } catch (err) {
@@ -143,7 +180,7 @@ export function initBudgetAndRecurringHandlers() {
       return;
     }
 
-    if (suppressNextCardClick) return;
+    if (capsGrid.dataset.swipeSuppress === '1') return;
     const openRow = e.target.closest('.swipe-row.is-open');
     if (openRow) {
       openRow.classList.remove('is-open');
@@ -161,6 +198,7 @@ export function initBudgetAndRecurringHandlers() {
     document.getElementById('newCatCapGroup').style.display = 'flex';
     document.getElementById('newCatCap').required = true;
     document.getElementById('newCatCap').value = (Number(card.dataset.catCap) / 100).toFixed(2);
+    setCategorySwatchColor(card.dataset.catColor || '#6366f1');
     openModal('categoryModalOverlay');
   });
 
@@ -170,6 +208,7 @@ export function initBudgetAndRecurringHandlers() {
     const kind = document.getElementById('newCatKind').value;
     const name = document.getElementById('newCatName').value.trim();
     const capVal = document.getElementById('newCatCap').value;
+    const color = document.getElementById('newCatColor')?.value || (kind === 'INCOME' ? '#14b8a6' : '#6366f1');
     const monthlyCapMinor = kind === 'INCOME' && !editId ? null : Math.round(Number(capVal) * 100);
 
     try {
@@ -177,7 +216,7 @@ export function initBudgetAndRecurringHandlers() {
         const res = await apiFetch(`/api/categories/${editId}`, {
           method: 'PATCH',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ name, monthlyCapMinor }),
+          body: JSON.stringify({ name, monthlyCapMinor, color }),
         });
         if (!res.ok) {
           showToast(await readErrorMessage(res, 'Could not update category.'), true);
@@ -187,7 +226,6 @@ export function initBudgetAndRecurringHandlers() {
         showToast('Category updated.');
         await fetchDashboard();
       } else {
-        const color = kind === 'INCOME' ? '#14b8a6' : '#6366f1';
         const res = await apiFetch('/api/categories', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -277,7 +315,47 @@ export function initBudgetAndRecurringHandlers() {
     }
   });
 
-  document.getElementById('recurringList').addEventListener('click', async (e) => {
+  const recurringList = document.getElementById('recurringList');
+  attachSwipeLeft(recurringList);
+
+  recurringList.addEventListener('click', async (e) => {
+    const deleteRuleBtn = e.target.closest('[data-delete-rule]');
+    if (deleteRuleBtn) {
+      e.stopPropagation();
+      const ruleId = deleteRuleBtn.dataset.deleteRule;
+      const ruleTitle = deleteRuleBtn.dataset.ruleTitle || 'this bill';
+      const confirmed = await confirmDialog({
+        title: `Delete "${ruleTitle}"?`,
+        message: 'This removes the recurring bill reminder. Existing posted transactions are not affected.',
+        confirmText: 'Delete Bill',
+        cancelText: 'Cancel',
+        tone: 'warning',
+      });
+      if (!confirmed) return;
+      try {
+        const res = await apiFetch(`/api/recurring/${ruleId}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ isActive: false }),
+        });
+        if (!res.ok) {
+          showToast(await readErrorMessage(res, 'Could not remove bill.'), true);
+          return;
+        }
+        showToast(`Deleted "${ruleTitle}".`);
+        await fetchDashboard();
+      } catch (err) {
+        handleActionError(err, 'Could not remove bill.');
+      }
+      return;
+    }
+
+    if (recurringList.dataset.swipeSuppress === '1') return;
+    const openRow = e.target.closest('.swipe-row.is-open');
+    if (openRow) {
+      openRow.classList.remove('is-open');
+      return;
+    }
     const editBtn = e.target.closest('[data-edit-rule]');
     if (editBtn) {
       const rule = state.dashboard?.dueRecurringRules.find((r) => r.id === editBtn.dataset.editRule);

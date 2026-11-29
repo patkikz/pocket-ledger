@@ -670,6 +670,18 @@ export function createAppHandler({
           }
         }
 
+        if (req.method === 'PATCH' && url.pathname === '/api/categories/reorder') {
+          const body = await readJsonBody(req);
+          try {
+            const categories = await ledger.reorderCategories(userId, body.orderedIds);
+            notifyUser(userId, 'category_updated');
+            return replyJson(200, { categories });
+          } catch (err) {
+            const status = /access denied|not found/i.test(err.message) ? 403 : 400;
+            return replyJson(status, { error: err.message });
+          }
+        }
+
         const catPatchMatch = url.pathname.match(/^\/api\/categories\/([^/]+)$/);
         if (req.method === 'PATCH' && catPatchMatch) {
           const categoryId = catPatchMatch[1];
@@ -680,7 +692,9 @@ export function createAppHandler({
               monthlyCapMinor: body.monthlyCapMinor !== undefined
                 ? (body.monthlyCapMinor !== null ? Number(body.monthlyCapMinor) : null)
                 : undefined,
+              color: body.color,
               isArchived: body.isArchived,
+              sortOrder: body.sortOrder,
             });
             notifyUser(userId, 'category_updated');
             return replyJson(200, { category });

@@ -4,6 +4,9 @@ import { maybeShowOnboarding } from './onboarding.js';
 
 let onActivityInvalidate = null;
 
+const TRASH_SVG_MOBILE = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>`;
+const TRASH_SVG_DESKTOP = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>`;
+
 export function setActivityInvalidateHandler(fn) {
   onActivityInvalidate = fn;
 }
@@ -68,7 +71,7 @@ export function renderTxItems(transactions, containerEl, { showUndo = false, gro
           </div>`
         : '';
 
-      return `${dateHeader}<div class="tx-item ${isVoid ? 'voided' : ''}">
+      const txCardHtml = `<div class="tx-item ${isVoid ? 'voided' : ''} ${showUndo && !isVoid ? 'swipe-card-fg' : ''}">
         <div class="tx-left">
           <span class="tx-dot" style="background:${dotColor};" aria-hidden="true"></span>
           <div style="min-width:0;">
@@ -81,6 +84,17 @@ export function renderTxItems(transactions, containerEl, { showUndo = false, gro
           ${actionsHtml}
         </div>
       </div>`;
+
+      if (showUndo && !isVoid) {
+        return `${dateHeader}<div class="swipe-row swipe-row-tx">
+          <button type="button" class="swipe-delete-action" data-void-tx="${t.id}" aria-label="Undo transaction">
+            ${TRASH_SVG_MOBILE}
+            <span>Undo</span>
+          </button>
+          ${txCardHtml}
+        </div>`;
+      }
+      return `${dateHeader}${txCardHtml}`;
     })
     .join('');
 }
@@ -130,15 +144,22 @@ export function renderAll() {
   } else {
     recurringList.innerHTML = dueRules
       .map(
-        (r) => `<div class="bill-card">
-          <div>
-            <div style="font-weight:700;font-size:0.92rem;">${r.title} • ${formatMoney(r.defaultAmountMinor)}</div>
-            <div class="tx-sub">Due ${r.nextDueDate} from ${r.accountName}</div>
-          </div>
-          <div style="display:flex;gap:0.45rem;">
-            <button type="button" class="btn-mark-paid" data-post-rule="${r.id}">Mark Paid</button>
-            <button type="button" class="btn-secondary" data-edit-rule="${r.id}">Edit</button>
-            <button type="button" class="btn-secondary" data-skip-rule="${r.id}">Skip</button>
+        (r) => `<div class="swipe-row">
+          <button type="button" class="swipe-delete-action" data-delete-rule="${r.id}" data-rule-title="${r.title}" aria-label="Delete ${r.title}">
+            ${TRASH_SVG_MOBILE}
+            <span>Delete</span>
+          </button>
+          <div class="bill-card swipe-card-fg">
+            <div>
+              <div style="font-weight:700;font-size:0.92rem;">${r.title} • ${formatMoney(r.defaultAmountMinor)}</div>
+              <div class="tx-sub">Due ${r.nextDueDate} from ${r.accountName}</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:0.45rem;">
+              <button type="button" class="btn-mark-paid" data-post-rule="${r.id}">Mark Paid</button>
+              <button type="button" class="btn-secondary" data-edit-rule="${r.id}">Edit</button>
+              <button type="button" class="btn-secondary" data-skip-rule="${r.id}">Skip</button>
+              <button type="button" class="budget-delete-btn" data-delete-rule="${r.id}" data-rule-title="${r.title}" aria-label="Delete ${r.title}" title="Delete bill">${TRASH_SVG_DESKTOP}</button>
+            </div>
           </div>
         </div>`
       )
@@ -164,19 +185,28 @@ export function renderAll() {
           trendHtml = `<div class="budget-trend up">↑ ${formatMoney(c.deltaMinor)} vs last cycle</div>`;
         }
       }
-      const trashIconMobile = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>`;
-      const trashIconDesktop = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>`;
+      const expenseCats = d.categories.filter((cat) => cat.kind === 'EXPENSE');
+      const idx = expenseCats.findIndex((cat) => cat.id === c.id);
+      const isFirst = idx === 0;
+      const isLast = idx === expenseCats.length - 1;
       return `<div class="swipe-row" data-cat-row="${c.id}">
         <button type="button" class="swipe-delete-action" data-delete-cat="${c.id}" data-cat-name="${c.name}" aria-label="Delete ${c.name}">
-          ${trashIconMobile}
+          ${TRASH_SVG_MOBILE}
           <span>Delete</span>
         </button>
-        <div class="budget-card budget-card-btn swipe-card-fg" role="button" tabindex="0" data-edit-cat="${c.id}" data-cat-name="${c.name}" data-cat-cap="${cap}">
+        <div class="budget-card budget-card-btn swipe-card-fg" role="button" tabindex="0" data-edit-cat="${c.id}" data-cat-name="${c.name}" data-cat-cap="${cap}" data-cat-color="${c.color || '#6366f1'}">
           <div class="budget-top">
-            <span class="budget-name">${c.name}</span>
+            <span class="budget-name-wrap">
+              <span class="budget-color-dot" style="background:${c.color || '#6366f1'};" aria-hidden="true"></span>
+              <span class="budget-name">${c.name}</span>
+            </span>
             <div class="budget-top-right">
               <span class="budget-remaining ${isOver ? 'over' : ''}">${remLabel}</span>
-              <button type="button" class="budget-delete-btn" data-delete-cat="${c.id}" data-cat-name="${c.name}" aria-label="Delete ${c.name}" title="Delete category">${trashIconDesktop}</button>
+              <div class="cat-reorder-controls">
+                <button type="button" class="cat-move-btn" data-move-cat="up" data-cat-id="${c.id}" ${isFirst ? 'disabled' : ''} aria-label="Move ${c.name} up" title="Move up">↑</button>
+                <button type="button" class="cat-move-btn" data-move-cat="down" data-cat-id="${c.id}" ${isLast ? 'disabled' : ''} aria-label="Move ${c.name} down" title="Move down">↓</button>
+              </div>
+              <button type="button" class="budget-delete-btn" data-delete-cat="${c.id}" data-cat-name="${c.name}" aria-label="Delete ${c.name}" title="Delete category">${TRASH_SVG_DESKTOP}</button>
             </div>
           </div>
           <div class="progress-track">
@@ -188,6 +218,35 @@ export function renderAll() {
       </div>`;
     })
     .join('');
+
+  const archivedWrap = document.getElementById('archivedCategoriesWrap');
+  if (archivedWrap) {
+    const archived = d.archivedCategories || [];
+    if (archived.length === 0) {
+      archivedWrap.classList.add('hidden');
+      archivedWrap.innerHTML = '';
+    } else {
+      const wasOpen = archivedWrap.dataset.open === '1';
+      archivedWrap.classList.remove('hidden');
+      archivedWrap.innerHTML = `
+        <button type="button" class="archived-toggle-btn" id="toggleArchivedCatsBtn" aria-expanded="${wasOpen}">
+          <span>Archived categories (${archived.length})</span>
+          <span class="archived-chevron">${wasOpen ? '▴' : '▾'}</span>
+        </button>
+        <div class="archived-cats-list ${wasOpen ? '' : 'hidden'}" id="archivedCatsList">
+          ${archived.map((c) => `
+            <div class="archived-cat-pill">
+              <span class="archived-cat-info">
+                <span class="budget-color-dot" style="background:${c.color || '#6366f1'};" aria-hidden="true"></span>
+                <span>${c.name}</span>
+              </span>
+              <button type="button" class="btn-secondary btn-sm" data-restore-cat="${c.id}" data-cat-name="${c.name}">Restore</button>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    }
+  }
 
   const activeRecent = d.recentTransactions.filter((t) => !t.voidedAt).slice(0, 5);
   renderTxItems(activeRecent, document.getElementById('recentTxList'), { showUndo: false });

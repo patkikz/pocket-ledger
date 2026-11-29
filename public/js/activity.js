@@ -10,6 +10,7 @@ import {
 } from './state.js';
 import { fetchDashboard, renderTxItems, setActivityInvalidateHandler } from './dashboard.js';
 import { confirmDialog } from './confirm.js';
+import { attachSwipeLeft } from './swipe.js';
 
 const PAGE_SIZE = 25;
 
@@ -112,7 +113,19 @@ export function initActivityHandlers() {
     observer.observe(sentinel);
   }
 
-  document.getElementById('fullTxList').addEventListener('click', async (e) => {
+  const fullTxList = document.getElementById('fullTxList');
+  attachSwipeLeft(fullTxList);
+
+  fullTxList.addEventListener('click', async (e) => {
+    const voidBtn = e.target.closest('[data-void-tx]');
+    if (!voidBtn) {
+      if (fullTxList.dataset.swipeSuppress === '1') return;
+      const openRow = e.target.closest('.swipe-row.is-open');
+      if (openRow) {
+        openRow.classList.remove('is-open');
+        return;
+      }
+    }
     const editBtn = e.target.closest('[data-edit-tx]');
     if (editBtn) {
       const tx = state.activity.items.find((t) => t.id === editBtn.dataset.editTx)

@@ -209,6 +209,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
         icon TEXT NOT NULL DEFAULT 'tag',
         color TEXT NOT NULL DEFAULT '#6366f1',
         usage_count INTEGER NOT NULL DEFAULT 0,
+        sort_order INTEGER NOT NULL DEFAULT 999999,
         is_archived BOOLEAN NOT NULL DEFAULT FALSE,
         created_at TEXT NOT NULL
       )`,
@@ -282,6 +283,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS default_account_id TEXT`,
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_hash TEXT`,
       `ALTER TABLE categories ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT FALSE`,
+      `ALTER TABLE categories ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 999999`,
     ];
 
     const hasEmailVerifiedCol = await queryOne(
@@ -915,6 +917,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       icon: row.icon,
       color: row.color,
       usageCount: Number(row.usage_count),
+      sortOrder: Number(row.sort_order ?? 999999),
       isArchived: Boolean(row.is_archived),
       createdAt: row.created_at,
     };
@@ -950,7 +953,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     return getCategory(userId, categoryId);
   }
 
-  async function updateCategory(userId, categoryId, { name, monthlyCapMinor, isArchived } = {}) {
+  async function updateCategory(userId, categoryId, { name, monthlyCapMinor, color, isArchived, sortOrder } = {}) {
     const cat = await getCategory(userId, categoryId);
     const nextName = name !== undefined ? String(name).trim() : cat.name;
     if (!nextName) throw new TypeError('Category name cannot be empty');
@@ -959,11 +962,44 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       if (monthlyCapMinor !== null) assertPositiveIntegerMinor(monthlyCapMinor, 'monthlyCapMinor');
       nextCap = cat.kind === 'INCOME' ? null : monthlyCapMinor;
     }
+    let nextColor = cat.color;
+    if (color !== undefined) {
+      const c = String(color).trim();
+      if (!/^#[0-9a-fA-F]{6}$/.test(c)) {
+        throw new TypeError('Category color must be a 6-digit hex code');
+      }
+      nextColor = c;
+    }
+    const nextSortOrder = sortOrder !== undefined ? Number(sortOrder) : cat.sortOrder;
     const nextArchived = isArchived !== undefined ? Boolean(isArchived) : Boolean(cat.isArchived);
     await query(`
-      UPDATE categories SET name = $1, monthly_cap_minor = $2, is_archived = $3 WHERE id = $4 AND user_id = $5
-    `, [nextName, nextCap, nextArchived, categoryId, userId]);
+      UPDATE categories SET name = $1, monthly_cap_minor = $2, color = $3, sort_order = $4, is_archived = $5 WHERE id = $6 AND user_id = $7
+    `, [nextName, nextCap, nextColor, nextSortOrder, nextArchived, categoryId, userId]);
     return getCategory(userId, categoryId);
+  }
+
+  async function reorderCategories(userId, orderedIds) {
+    if (!Array.isArray(orderedIds) || orderedIds.length === 0) {
+      throw new TypeError('orderedIds must be a non-empty array');
+    }
+    return runInTransaction(async (txQuery) => {
+      for (let idx = 0; idx < orderedIds.length; idx += 1) {
+        const id = String(orderedIds[idx]);
+        const owned = await txQuery(`SELECT id FROM categories WHERE id = $1 AND user_id = $2`, [id, userId]);
+        if (!owned.rows[0]) {
+          throw new Error(`Category not found or access denied for tenant ${userId}`);
+        }
+        await txQuery(`UPDATE categories SET sort_order = $1 WHERE id = $2 AND user_id = $3`, [idx + 1, id, userId]);
+      }
+      const res = await txQuery(`
+        SELECT id, name, sort_order FROM categories WHERE user_id = $1 AND is_archived = FALSE ORDER BY sort_order ASC, usage_count DESC, name ASC
+      `, [userId]);
+      return res.rows.map((row) => ({
+        id: row.id,
+        name: row.name,
+        sortOrder: Number(row.sort_order ?? 999999),
+      }));
+    });
   }
 
   async function getTransaction(userId, transactionId) {
@@ -1446,8 +1482,20 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     }
 
     const rawCategories = await queryAll(`
-      SELECT * FROM categories WHERE user_id = $1 AND is_archived = FALSE ORDER BY usage_count DESC, name ASC
+      SELECT * FROM categories WHERE user_id = $1 AND is_archived = FALSE ORDER BY sort_order ASC, usage_count DESC, name ASC
     `, [userId]);
+
+    const archivedCategories = (await queryAll(`
+      SELECT * FROM categories WHERE user_id = $1 AND is_archived = TRUE ORDER BY name ASC
+    `, [userId])).map((c) => ({
+      id: c.id,
+      name: c.name,
+      kind: c.kind,
+      icon: c.icon,
+      color: c.color,
+      monthlyCapMinor: c.monthly_cap_minor !== null ? Number(c.monthly_cap_minor) : null,
+      isArchived: true,
+    }));
 
     let totalMonthlyCapMinor = 0;
     const categories = rawCategories.map((c) => {
@@ -1562,6 +1610,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       },
       accounts,
       categories,
+      archivedCategories,
       dueRecurringRules,
       recentTransactions,
     };
@@ -1719,6 +1768,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     getCategory,
     updateCategoryCap,
     updateCategory,
+    reorderCategories,
     recordTransaction,
     getTransaction,
     updateTransaction,

@@ -266,4 +266,41 @@ test('HTTP PATCH endpoints enforce session auth + tenant isolation for transacti
   });
   assert.equal(dashAfterDel.status, 200);
   assert.equal(dashAfterDel.json().categories.some((c) => c.id === catId), false);
+  assert.equal(dashAfterDel.json().archivedCategories.some((c) => c.id === catId), true);
+
+  // Tenant A can restore archived category and update its color
+  const restoreCat = await invokeHandler(handler, {
+    method: 'PATCH',
+    url: `/api/categories/${catId}`,
+    headers: { 'content-type': 'application/json', cookie: cookieA },
+    body: { isArchived: false, color: '#10b981' },
+  });
+  assert.equal(restoreCat.status, 200);
+  assert.equal(restoreCat.json().category.isArchived, false);
+  assert.equal(restoreCat.json().category.color, '#10b981');
+
+  // Tenant A can reorder categories
+  const dashBeforeReorder = await invokeHandler(handler, {
+    method: 'GET',
+    url: '/api/dashboard',
+    headers: { cookie: cookieA },
+  });
+  const reversedIds = dashBeforeReorder.json().categories.map((c) => c.id).reverse();
+  const reorderRes = await invokeHandler(handler, {
+    method: 'PATCH',
+    url: '/api/categories/reorder',
+    headers: { 'content-type': 'application/json', cookie: cookieA },
+    body: { orderedIds: reversedIds },
+  });
+  assert.equal(reorderRes.status, 200);
+
+  const dashAfterReorder = await invokeHandler(handler, {
+    method: 'GET',
+    url: '/api/dashboard',
+    headers: { cookie: cookieA },
+  });
+  assert.deepEqual(
+    dashAfterReorder.json().categories.map((c) => c.id),
+    reversedIds
+  );
 });
