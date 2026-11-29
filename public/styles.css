@@ -81,6 +81,7 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+html:has(#onboardingOverlay:not(.hidden), #pinLockOverlay:not(.hidden)),
 body:has(#onboardingOverlay:not(.hidden), #pinLockOverlay:not(.hidden)) {
   overflow: hidden;
   height: 100dvh;
