@@ -303,7 +303,7 @@ test('PWA installability assets: manifest icons, SVG icon, service worker /api/ 
   assert.equal(htmlRes.status, 200);
   assert.match(htmlRes.text, /apple-mobile-web-app-capable/);
   assert.match(htmlRes.text, /apple-mobile-web-app-status-bar-style/);
-  assert.match(htmlRes.text, /<link rel="apple-touch-icon" href="\/icons\/icon-192\.png"/);
+  assert.match(htmlRes.text, /<link rel="apple-touch-icon"(?: sizes="180x180")? href="\/icons\/(?:apple-touch-icon|icon-192)\.png(?:\?v=\d+)?"/);
   assert.match(htmlRes.text, /\/icons\/icon\.svg/);
 
   const jsRes = await invokeHandler(handler, { method: 'GET', url: '/app.js' });

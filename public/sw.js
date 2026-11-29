@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pocketledger-shell-v14';
+const CACHE_NAME = 'pocketledger-shell-v15';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -23,6 +23,7 @@ const SHELL_ASSETS = [
   '/icons/icon.svg',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
+  '/icons/apple-touch-icon.png?v=2',
 ];
 
 self.addEventListener('install', (event) => {
