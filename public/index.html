@@ -288,6 +288,23 @@
       </div>
 
       <div class="topbar-actions">
+        <div class="notif-menu-wrap">
+          <button type="button" class="notif-bell-btn" id="openNotificationsBtn" aria-label="Notifications" aria-expanded="false" aria-haspopup="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
+              <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+            </svg>
+            <span id="notifBadge" class="notif-badge hidden">0</span>
+          </button>
+          <div id="notifDropdown" class="notif-dropdown hidden" role="dialog" aria-label="Notifications">
+            <div class="notif-dropdown-header">
+              <span class="notif-dropdown-title">Notifications</span>
+              <button type="button" class="text-link" id="markAllNotifsReadBtn">Mark all read</button>
+            </div>
+            <div class="notif-list" id="notifList"></div>
+          </div>
+        </div>
+
         <div class="profile-menu-wrap">
           <button type="button" class="profile-chip" id="openProfileBtn" aria-label="Profile menu" aria-expanded="false" aria-haspopup="menu">
             <span id="topbarAvatar" class="profile-avatar-sm">?</span>
@@ -776,6 +793,55 @@
                     <button type="button" class="tab-btn" data-theme-choice="dark" role="radio" aria-checked="false">Dark</button>
                     <button type="button" class="tab-btn" data-theme-choice="light" role="radio" aria-checked="false">Light</button>
                   </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="account-group">
+              <h3 class="account-group-title">Notifications</h3>
+              <div class="account-panel">
+                <div class="account-panel-row">
+                  <div class="account-row-meta">
+                    <span class="account-row-label">Mobile push alerts</span>
+                    <span class="account-row-hint" id="pushStatusHint">Lock-screen alerts when the app is closed</span>
+                  </div>
+                  <button type="button" class="btn-secondary btn-sm" id="pushSubToggleBtn">Enable</button>
+                </div>
+                <p class="account-demo-notice hidden" id="iosPushHint" style="margin:0.5rem 1rem;">
+                  On iOS, tap Share → Add to Home Screen first so Safari can deliver push notifications.
+                </p>
+                <div class="account-panel-row">
+                  <div class="account-row-meta">
+                    <label for="notifyPartnerToggle" class="account-row-label">Partner activity</label>
+                    <span class="account-row-hint">When your partner logs or contributes in Household</span>
+                  </div>
+                  <label class="pl-switch">
+                    <input type="checkbox" id="notifyPartnerToggle" checked />
+                    <span class="pl-switch-slider"></span>
+                  </label>
+                </div>
+                <div class="account-panel-row">
+                  <div class="account-row-meta">
+                    <label for="notifyBillsToggle" class="account-row-label">Due bill reminders</label>
+                    <span class="account-row-hint">Recurring bills due today or tomorrow</span>
+                  </div>
+                  <label class="pl-switch">
+                    <input type="checkbox" id="notifyBillsToggle" checked />
+                    <span class="pl-switch-slider"></span>
+                  </label>
+                </div>
+                <div class="account-panel-row">
+                  <div class="account-row-meta">
+                    <label for="notifyBudgetsToggle" class="account-row-label">Budget cap alerts</label>
+                    <span class="account-row-hint">Alert when spending hits 80% or 100% of cap</span>
+                  </div>
+                  <label class="pl-switch">
+                    <input type="checkbox" id="notifyBudgetsToggle" checked />
+                    <span class="pl-switch-slider"></span>
+                  </label>
+                </div>
+                <div class="account-panel-footer">
+                  <button type="button" class="btn-secondary btn-sm hidden" id="testPushBtn">Send test notification</button>
                 </div>
               </div>
             </div>

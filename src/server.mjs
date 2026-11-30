@@ -7,6 +7,7 @@ import { createPostgresLedger } from './ledger-pg.mjs';
 import { seedDefaultTenants } from './seed.mjs';
 import { createRateLimiter, getClientIp } from './rate-limit.mjs';
 import { createMailer } from './mailer.mjs';
+import { createPushService } from './push.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -105,6 +106,7 @@ export function createAppHandler({
   databaseUrl = process.env.DATABASE_URL,
   disableDemo = process.env.DISABLE_DEMO === '1',
   mailer = createMailer(),
+  pushService = createPushService(),
 } = {}) {
   const usePostgres = !dbPath && Boolean(databaseUrl);
   const resolvedDbPath = dbPath || process.env.DB_PATH || path.join(__dirname, '..', 'pocket-ledger.sqlite');
@@ -205,6 +207,29 @@ export function createAppHandler({
       }
     }
     notifyUser(userId, reason, { scope: 'personal' });
+  }
+
+  async function pushLatestToPeers(actorUserId) {
+    try {
+      const hh = await ledger.getUserHousehold(actorUserId);
+      if (!hh) return;
+      const memberIds = await ledger.listHouseholdMemberIds(hh.id);
+      for (const memberId of memberIds) {
+        if (memberId === actorUserId) continue;
+        const { items } = await ledger.listNotifications(memberId, { limit: 1 });
+        const latest = items?.[0];
+        if (latest && !latest.isRead) {
+          await pushService.sendToUser(ledger, memberId, {
+            title: latest.title,
+            body: latest.body,
+            url: '/',
+            tag: `pl-${latest.kind.toLowerCase()}`,
+          });
+        }
+      }
+    } catch {
+      // Never block HTTP mutation on push delivery failures
+    }
   }
 
   const heartbeatTimer = setInterval(() => {
@@ -647,6 +672,7 @@ export function createAppHandler({
           const dash = await ledger.getCycleDashboard(userId, tx.occurredOn, scope);
           const catSummary = dash.categories.find((c) => c.id === tx.categoryId);
           await notifyScope(userId, 'transaction_created', scope);
+          if (scope === 'household') void pushLatestToPeers(userId);
           return replyJson(201, {
             transaction: tx,
             categoryRemainingCapMinor: catSummary ? catSummary.remainingCapMinor : null,
@@ -887,6 +913,9 @@ export function createAppHandler({
             ...(body.homeCurrencyCode !== undefined ? { homeCurrencyCode: body.homeCurrencyCode } : {}),
             ...(body.budgetCycleStartDay !== undefined ? { budgetCycleStartDay: body.budgetCycleStartDay } : {}),
             ...(body.budgetCycleFrequency !== undefined ? { budgetCycleFrequency: body.budgetCycleFrequency } : {}),
+            ...(body.notifyPartner !== undefined ? { notifyPartner: body.notifyPartner } : {}),
+            ...(body.notifyBills !== undefined ? { notifyBills: body.notifyBills } : {}),
+            ...(body.notifyBudgets !== undefined ? { notifyBudgets: body.notifyBudgets } : {}),
           });
           notifyUser(userId, 'profile_updated');
           return replyJson(200, { user: updatedUser });
@@ -1011,6 +1040,7 @@ export function createAppHandler({
           try {
             const household = await ledger.joinHouseholdByCode(userId, body.code);
             await notifyScope(userId, 'household_joined', 'household');
+            void pushLatestToPeers(userId);
             return replyJson(200, { household });
           } catch (err) {
             return replyJson(err.statusCode || 400, { error: err.message });
@@ -1043,11 +1073,67 @@ export function createAppHandler({
             });
             await notifyScope(userId, 'household_contribute', 'personal');
             await notifyScope(userId, 'household_contribute', 'household');
+            void pushLatestToPeers(userId);
             return replyJson(201, result);
           } catch (err) {
             const status = err.statusCode || (/access denied|not found/i.test(err.message) ? 403 : 400);
             return replyJson(status, { error: err.message });
           }
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/notifications') {
+          const dueCreated = await ledger.checkDueBillNotifications(userId);
+          for (const n of dueCreated) {
+            void pushService.sendToUser(ledger, userId, { title: n.title, body: n.body, url: '/', tag: 'pl-due-bill' });
+          }
+          const limit = Number(url.searchParams.get('limit') || 30);
+          const result = await ledger.listNotifications(userId, { limit });
+          return replyJson(200, result);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/notifications/read-all') {
+          const result = await ledger.markAllNotificationsRead(userId);
+          return replyJson(200, result);
+        }
+
+        const notifReadMatch = url.pathname.match(/^\/api\/notifications\/([^/]+)\/read$/);
+        if (req.method === 'POST' && notifReadMatch) {
+          const result = await ledger.markNotificationRead(userId, notifReadMatch[1]);
+          return replyJson(200, result);
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/push/vapid-public-key') {
+          return replyJson(200, { publicKey: pushService.getPublicKey() });
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/push/subscribe') {
+          const body = await readJsonBody(req);
+          try {
+            await ledger.savePushSubscription(userId, {
+              endpoint: body.endpoint,
+              keys: body.keys,
+              userAgent: req.headers['user-agent'] || '',
+            });
+            return replyJson(201, { ok: true });
+          } catch (err) {
+            return replyJson(400, { error: err.message });
+          }
+        }
+
+        if (req.method === 'DELETE' && url.pathname === '/api/push/subscribe') {
+          const body = await readJsonBody(req);
+          const result = await ledger.deletePushSubscription(userId, body.endpoint);
+          return replyJson(200, { ok: true, ...result });
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/push/test') {
+          const result = await pushService.sendToUser(ledger, userId, {
+            title: 'PocketLedger',
+            body: 'Push notifications are working on this device!',
+            url: '/',
+            tag: 'pl-test',
+          });
+          return replyJson(200, result);
         }
 
         if (req.method === 'GET' && url.pathname === '/api/export.csv') {

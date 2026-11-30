@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pocketledger-shell-v30';
+const CACHE_NAME = 'pocketledger-shell-v32';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -18,6 +18,7 @@ const SHELL_ASSETS = [
   '/js/activity.js',
   '/js/settings.js',
   '/js/profile.js',
+  '/js/notifications.js',
   '/js/realtime.js',
   '/js/pull-to-refresh.js',
   '/manifest.json',
@@ -75,5 +76,44 @@ self.addEventListener('fetch', (event) => {
         return response;
       })
       .catch(() => (request.mode === 'navigate' ? caches.match('/index.html') : caches.match(request)))
+  );
+});
+
+self.addEventListener('push', (event) => {
+  let payload = { title: 'PocketLedger', body: '', url: '/', tag: 'pocketledger-alert' };
+  try {
+    if (event.data) {
+      payload = { ...payload, ...event.data.json() };
+    }
+  } catch {
+    if (event.data) payload.body = event.data.text();
+  }
+
+  event.waitUntil(
+    self.registration.showNotification(payload.title || 'PocketLedger', {
+      body: payload.body || '',
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      tag: payload.tag || 'pocketledger-alert',
+      data: { url: payload.url || '/' },
+    })
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl = event.notification?.data?.url || '/';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if ('focus' in client) {
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
+    })
   );
 });

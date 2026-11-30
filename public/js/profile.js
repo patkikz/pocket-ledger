@@ -104,7 +104,63 @@ export function renderProfile(user, accounts = []) {
     savePinBtn.textContent = user.hasPin ? 'Update PIN' : 'Set PIN';
   }
 
+  const np = document.getElementById('notifyPartnerToggle');
+  if (np) np.checked = user.notifyPartner !== false;
+  const nb = document.getElementById('notifyBillsToggle');
+  if (nb) nb.checked = user.notifyBills !== false;
+  const nbg = document.getElementById('notifyBudgetsToggle');
+  if (nbg) nbg.checked = user.notifyBudgets !== false;
+
+  syncPushStatus();
   renderHouseholdPanel(user);
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; i += 1) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+async function syncPushStatus() {
+  const btn = document.getElementById('pushSubToggleBtn');
+  const testBtn = document.getElementById('testPushBtn');
+  const hint = document.getElementById('pushStatusHint');
+  const iosHint = document.getElementById('iosPushHint');
+  if (!btn) return;
+
+  const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent || '');
+  const isStandalone = window.matchMedia?.('(display-mode: standalone)')?.matches || navigator.standalone === true;
+  if (iosHint) {
+    iosHint.classList.toggle('hidden', !(isIos && !isStandalone));
+  }
+
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    btn.disabled = true;
+    btn.textContent = 'Unavailable';
+    if (hint) hint.textContent = isIos && !isStandalone
+      ? 'Add to Home Screen to enable push on iOS'
+      : 'Push notifications are not supported in this browser';
+    testBtn?.classList.add('hidden');
+    return;
+  }
+
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    const isSubscribed = Boolean(sub);
+    btn.disabled = false;
+    btn.textContent = isSubscribed ? 'Enabled' : 'Enable';
+    btn.classList.toggle('btn-primary', isSubscribed);
+    btn.classList.toggle('btn-secondary', !isSubscribed);
+    testBtn?.classList.toggle('hidden', !isSubscribed);
+  } catch {
+    btn.disabled = false;
+  }
 }
 
 function renderHouseholdPanel(user) {
@@ -393,6 +449,92 @@ export function initProfileHandlers() {
       state.referenceDate = e.target.value;
       fetchDashboard().catch((err) => handleActionError(err, 'Could not load dashboard.'));
     }
+  });
+
+  [
+    ['notifyPartnerToggle', 'notifyPartner', 'Partner activity notifications'],
+    ['notifyBillsToggle', 'notifyBills', 'Due bill reminders'],
+    ['notifyBudgetsToggle', 'notifyBudgets', 'Budget cap alerts'],
+  ].forEach(([elId, field, label]) => {
+    document.getElementById(elId)?.addEventListener('change', async (e) => {
+      try {
+        await patchProfile({ [field]: e.target.checked }, `${label} ${e.target.checked ? 'enabled' : 'disabled'}.`);
+      } catch (err) {
+        handleActionError(err, `Could not update ${label.toLowerCase()}.`);
+      }
+    });
+  });
+
+  document.getElementById('pushSubToggleBtn')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+      showToast('Push notifications are not supported on this device/browser.', true);
+      return;
+    }
+    await withButtonLoading(btn, 'Updating...', async () => {
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        const existing = await reg.pushManager.getSubscription();
+        if (existing) {
+          await apiFetch('/api/push/subscribe', {
+            method: 'DELETE',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ endpoint: existing.endpoint }),
+          });
+          await existing.unsubscribe();
+          showToast('Mobile push notifications disabled.');
+          await syncPushStatus();
+          return;
+        }
+
+        const permission = await Notification.requestPermission();
+        if (permission !== 'granted') {
+          showToast('Notification permission was not granted.', true);
+          return;
+        }
+
+        const keyRes = await apiFetch('/api/push/vapid-public-key');
+        if (!keyRes.ok) {
+          showToast('Could not fetch push key.', true);
+          return;
+        }
+        const { publicKey } = await keyRes.json();
+        const sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(publicKey),
+        });
+        const subJson = sub.toJSON();
+        const saveRes = await apiFetch('/api/push/subscribe', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ endpoint: subJson.endpoint, keys: subJson.keys }),
+        });
+        if (!saveRes.ok) {
+          showToast(await readErrorMessage(saveRes, 'Could not save push subscription.'), true);
+          return;
+        }
+        showToast('Mobile push notifications enabled!');
+        await syncPushStatus();
+      } catch (err) {
+        handleActionError(err, 'Could not update push notifications.');
+      }
+    });
+  });
+
+  document.getElementById('testPushBtn')?.addEventListener('click', async (e) => {
+    await withButtonLoading(e.currentTarget, 'Sending...', async () => {
+      try {
+        const res = await apiFetch('/api/push/test', { method: 'POST' });
+        if (!res.ok) {
+          showToast(await readErrorMessage(res, 'Could not send test notification.'), true);
+          return;
+        }
+        const data = await res.json();
+        showToast(data.sent > 0 ? 'Test push sent! Check your device.' : 'No active push devices found.');
+      } catch (err) {
+        handleActionError(err, 'Could not send test notification.');
+      }
+    });
   });
 
   document.getElementById('createHouseholdBtn')?.addEventListener('click', async (e) => {

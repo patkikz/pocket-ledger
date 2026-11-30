@@ -247,6 +247,35 @@ export function createLedgerDb(dbPath = ':memory:') {
     );
 
     CREATE INDEX IF NOT EXISTS idx_household_invites_code ON household_invites(code);
+
+    CREATE TABLE IF NOT EXISTS notifications (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      household_id TEXT,
+      kind TEXT NOT NULL CHECK (kind IN ('PARTNER_ACTIVITY', 'DUE_BILL', 'BUDGET_ALERT')),
+      title TEXT NOT NULL,
+      body TEXT NOT NULL DEFAULT '',
+      link_view TEXT NOT NULL DEFAULT 'home',
+      link_scope TEXT NOT NULL DEFAULT 'personal',
+      dedup_key TEXT,
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(user_id, created_at DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedup ON notifications(user_id, dedup_key) WHERE dedup_key IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      endpoint TEXT NOT NULL UNIQUE,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      user_agent TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id);
   `);
 
   const userColumns = db.prepare(`PRAGMA table_info(users)`).all();
@@ -274,6 +303,15 @@ export function createLedgerDb(dbPath = ':memory:') {
   }
   if (!userColumns.some((col) => col.name === 'budget_cycle_frequency')) {
     db.exec(`ALTER TABLE users ADD COLUMN budget_cycle_frequency TEXT NOT NULL DEFAULT 'MONTHLY'`);
+  }
+  if (!userColumns.some((col) => col.name === 'notify_partner')) {
+    db.exec(`ALTER TABLE users ADD COLUMN notify_partner INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!userColumns.some((col) => col.name === 'notify_bills')) {
+    db.exec(`ALTER TABLE users ADD COLUMN notify_bills INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!userColumns.some((col) => col.name === 'notify_budgets')) {
+    db.exec(`ALTER TABLE users ADD COLUMN notify_budgets INTEGER NOT NULL DEFAULT 1`);
   }
 
   const categoryColumns = db.prepare(`PRAGMA table_info(categories)`).all();
@@ -542,6 +580,242 @@ export function createLedgerDb(dbPath = ':memory:') {
     };
   }
 
+  const NOTIF_CURRENCY_SYMBOLS = { USD: '$', PHP: '₱', EUR: '€', GBP: '£' };
+
+  function formatNotifMoney(amountMinor, currencyCode = 'USD') {
+    const sym = NOTIF_CURRENCY_SYMBOLS[currencyCode] || `${currencyCode} `;
+    const abs = Math.abs(Number(amountMinor) || 0);
+    const whole = Math.floor(abs / 100).toLocaleString('en-US');
+    const cents = String(abs % 100).padStart(2, '0');
+    return `${sym}${whole}.${cents}`;
+  }
+
+  function createNotification(userId, {
+    householdId = null,
+    kind,
+    title,
+    body = '',
+    linkView = 'home',
+    linkScope = 'personal',
+    dedupKey = null,
+  }) {
+    const user = getUser(userId);
+    if (!user) return null;
+    if (kind === 'PARTNER_ACTIVITY' && !user.notifyPartner) return null;
+    if (kind === 'DUE_BILL' && !user.notifyBills) return null;
+    if (kind === 'BUDGET_ALERT' && !user.notifyBudgets) return null;
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const res = db.prepare(`
+      INSERT OR IGNORE INTO notifications (
+        id, user_id, household_id, kind, title, body, link_view, link_scope, dedup_key, is_read, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    `).run(id, userId, householdId, kind, title, body, linkView, linkScope, dedupKey, now);
+
+    if (Number(res.changes) === 0) return null;
+    return {
+      id,
+      userId,
+      householdId,
+      kind,
+      title,
+      body,
+      linkView,
+      linkScope,
+      isRead: false,
+      createdAt: now,
+    };
+  }
+
+  function listNotifications(userId, { limit = 30 } = {}) {
+    const safeLimit = Math.max(1, Math.min(100, Number(limit) || 30));
+    const rows = db.prepare(`
+      SELECT * FROM notifications
+      WHERE user_id = ?
+      ORDER BY created_at DESC
+      LIMIT ?
+    `).all(userId, safeLimit);
+
+    const unreadRow = db.prepare(`
+      SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0
+    `).get(userId);
+
+    return {
+      items: rows.map((r) => ({
+        id: r.id,
+        userId: r.user_id,
+        householdId: r.household_id ?? null,
+        kind: r.kind,
+        title: r.title,
+        body: r.body,
+        linkView: r.link_view,
+        linkScope: r.link_scope,
+        isRead: Boolean(r.is_read),
+        createdAt: r.created_at,
+      })),
+      unreadCount: Number(unreadRow?.cnt ?? 0),
+    };
+  }
+
+  function markNotificationRead(userId, notificationId) {
+    db.prepare(`UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?`).run(notificationId, userId);
+    const unreadRow = db.prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0`).get(userId);
+    return { unreadCount: Number(unreadRow?.cnt ?? 0) };
+  }
+
+  function markAllNotificationsRead(userId) {
+    db.prepare(`UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0`).run(userId);
+    return { unreadCount: 0 };
+  }
+
+  function savePushSubscription(userId, { endpoint, keys, userAgent = '' } = {}) {
+    if (!endpoint || typeof endpoint !== 'string') throw new TypeError('Push subscription endpoint is required');
+    if (!keys?.p256dh || !keys?.auth) throw new TypeError('Push subscription keys (p256dh, auth) are required');
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth, user_agent, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(endpoint) DO UPDATE SET
+        user_id = excluded.user_id,
+        p256dh = excluded.p256dh,
+        auth = excluded.auth,
+        user_agent = excluded.user_agent
+    `).run(id, userId, endpoint.trim(), String(keys.p256dh), String(keys.auth), String(userAgent || '').slice(0, 200), now);
+    return { ok: true };
+  }
+
+  function deletePushSubscription(userId, endpoint) {
+    if (!endpoint) return { deleted: false };
+    const res = db.prepare(`DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint = ?`).run(userId, String(endpoint).trim());
+    return { deleted: Number(res.changes) > 0 };
+  }
+
+  function deletePushSubscriptionByEndpoint(endpoint) {
+    if (!endpoint) return;
+    db.prepare(`DELETE FROM push_subscriptions WHERE endpoint = ?`).run(String(endpoint).trim());
+  }
+
+  function listPushSubscriptions(userId) {
+    return db.prepare(`SELECT * FROM push_subscriptions WHERE user_id = ? ORDER BY created_at DESC`).all(userId).map((r) => ({
+      id: r.id,
+      endpoint: r.endpoint,
+      keys: { p256dh: r.p256dh, auth: r.auth },
+      userAgent: r.user_agent || '',
+      createdAt: r.created_at,
+    }));
+  }
+
+  function checkDueBillNotifications(userId, todayStr = new Date().toISOString().slice(0, 10)) {
+    const user = getUser(userId);
+    if (!user || !user.notifyBills) return [];
+
+    const [y, m, d] = todayStr.split('-').map(Number);
+    const tomorrowStr = new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+    const hh = getUserHousehold(userId);
+
+    const created = [];
+    const rules = db.prepare(`
+      SELECT * FROM recurring_rules
+      WHERE is_active = 1
+        AND next_due_date <= ?
+        AND ((user_id = ? AND household_id IS NULL)${hh ? ' OR household_id = ?' : ''})
+    `).all(...(hh ? [tomorrowStr, userId, hh.id] : [tomorrowStr, userId]));
+
+    for (const r of rules) {
+      const isHh = Boolean(r.household_id);
+      const currency = isHh && hh ? hh.currencyCode : user.homeCurrencyCode;
+      const amtStr = formatNotifMoney(r.default_amount_minor, currency);
+      const whenLabel = r.next_due_date < todayStr
+        ? 'Overdue'
+        : r.next_due_date === todayStr
+          ? 'Due today'
+          : 'Due tomorrow';
+      const notif = createNotification(userId, {
+        householdId: r.household_id ?? null,
+        kind: 'DUE_BILL',
+        title: `${r.title} · ${whenLabel} (${amtStr})`,
+        body: isHh && hh ? `${hh.name} · Due Soon` : 'Personal · Due Soon',
+        linkView: 'home',
+        linkScope: isHh ? 'household' : 'personal',
+        dedupKey: `due:${r.id}:${r.next_due_date}`,
+      });
+      if (notif) created.push(notif);
+    }
+    return created;
+  }
+
+  function emitTransactionNotifications(actorUserId, tx, scope, { skipPartner = false } = {}) {
+    if (!tx || tx.type === 'ADJUSTMENT') return;
+    const actor = getUser(actorUserId);
+    if (!actor) return;
+    const actorName = actor.displayName || actor.email.split('@')[0];
+
+    if (scope === 'household' && tx.householdId && !skipPartner) {
+      const hh = getUserHousehold(actorUserId);
+      const currency = hh?.currencyCode || actor.homeCurrencyCode;
+      const amtStr = formatNotifMoney(tx.amountMinor, currency);
+      const actionVerb = tx.type === 'INCOME' ? 'added income' : tx.type === 'REFUND' ? 'logged a refund of' : tx.type === 'TRANSFER' ? 'transferred' : 'logged';
+      const catPart = tx.categoryName ? ` in ${tx.categoryName}` : '';
+      const title = `${actorName} ${actionVerb} ${amtStr}${catPart}`;
+      const body = tx.note ? `${hh?.name || 'Household'} · ${tx.note}` : (hh?.name || 'Household');
+      for (const memberId of listHouseholdMemberIds(tx.householdId)) {
+        if (memberId !== actorUserId) {
+          createNotification(memberId, {
+            householdId: tx.householdId,
+            kind: 'PARTNER_ACTIVITY',
+            title,
+            body,
+            linkView: 'home',
+            linkScope: 'household',
+          });
+        }
+      }
+    }
+
+    if (tx.type === 'EXPENSE' && tx.categoryId) {
+      const hh = scope === 'household' ? getUserHousehold(actorUserId) : null;
+      const cat = getCategory(actorUserId, tx.categoryId, scope);
+      if (cat && cat.kind === 'EXPENSE' && cat.monthlyCapMinor && cat.monthlyCapMinor > 0) {
+        const cycleStartDay = hh ? hh.budgetCycleStartDay : actor.budgetCycleStartDay;
+        const cycleFrequency = hh ? hh.budgetCycleFrequency : actor.budgetCycleFrequency;
+        const { cycleStart, cycleEnd } = getBudgetCycleWindow(tx.occurredOn, cycleStartDay, cycleFrequency);
+        const resolved = resolveScope(actorUserId, scope);
+        const sf = scopeFilter(resolved);
+        const spendRow = db.prepare(`
+          SELECT
+            COALESCE(SUM(CASE WHEN type = 'EXPENSE' THEN amount_minor ELSE 0 END), 0) -
+            COALESCE(SUM(CASE WHEN type = 'REFUND' THEN amount_minor ELSE 0 END), 0) AS net_minor
+          FROM transactions
+          WHERE ${sf.sql} AND category_id = ? AND voided_at IS NULL
+            AND occurred_on >= ? AND occurred_on <= ? AND type IN ('EXPENSE', 'REFUND')
+        `).get(...sf.params, cat.id, cycleStart, cycleEnd);
+
+        const netMinor = Number(spendRow?.net_minor ?? 0);
+        const pct = Math.round((netMinor / cat.monthlyCapMinor) * 100);
+        if (pct >= 80) {
+          const threshold = pct >= 100 ? 100 : 80;
+          const label = threshold === 100
+            ? `${cat.name} hit ${pct}% (over budget)`
+            : `${cat.name} reached ${pct}% of cap`;
+          const targets = scope === 'household' && hh ? listHouseholdMemberIds(hh.id) : [actorUserId];
+          for (const targetId of targets) {
+            createNotification(targetId, {
+              householdId: hh?.id ?? null,
+              kind: 'BUDGET_ALERT',
+              title: label,
+              body: hh ? `${hh.name} · Monthly Budgets` : 'Personal · Monthly Budgets',
+              linkView: 'home',
+              linkScope: scope,
+              dedupKey: `cap:${cat.id}:${cycleStart}:${threshold}`,
+            });
+          }
+        }
+      }
+    }
+  }
+
   function joinHouseholdByCode(userId, rawCode) {
     const existing = getUserHousehold(userId);
     if (existing) {
@@ -578,7 +852,23 @@ export function createLedgerDb(dbPath = ':memory:') {
         UPDATE household_invites SET used_at = ?, used_by = ? WHERE id = ?
       `).run(now, userId, invite.id);
 
-      return getUserHousehold(userId);
+      const hh = getUserHousehold(userId);
+      const joiner = getUser(userId);
+      const joinerName = joiner?.displayName || joiner?.email?.split('@')[0] || 'Your partner';
+      for (const memberId of listHouseholdMemberIds(invite.household_id)) {
+        if (memberId !== userId) {
+          createNotification(memberId, {
+            householdId: invite.household_id,
+            kind: 'PARTNER_ACTIVITY',
+            title: `${joinerName} joined ${hh?.name || 'your household'}`,
+            body: 'Household · Tap to view shared budget',
+            linkView: 'home',
+            linkScope: 'household',
+          });
+        }
+      }
+
+      return hh;
     });
   }
 
@@ -662,7 +952,23 @@ export function createLedgerDb(dbPath = ':memory:') {
         categoryId: hhCat.id,
         occurredOn,
         note: cleanNote || 'Household Contribution',
-      }, 'household');
+      }, 'household', { skipPartnerNotification: true });
+
+      const actor = getUser(userId);
+      const actorName = actor?.displayName || actor?.email?.split('@')[0] || 'Your partner';
+      const amtStr = formatNotifMoney(amountMinor, hh.currencyCode || actor?.homeCurrencyCode);
+      for (const memberId of listHouseholdMemberIds(hh.id)) {
+        if (memberId !== userId) {
+          createNotification(memberId, {
+            householdId: hh.id,
+            kind: 'PARTNER_ACTIVITY',
+            title: `${actorName} contributed ${amtStr} to ${hh.name}`,
+            body: cleanNote || 'Personal → Household contribution',
+            linkView: 'home',
+            linkScope: 'household',
+          });
+        }
+      }
 
       return { personalTransaction, householdTransaction };
     });
@@ -888,6 +1194,9 @@ export function createLedgerDb(dbPath = ':memory:') {
       homeCurrencyCode: u.home_currency_code,
       budgetCycleStartDay: Number(u.budget_cycle_start_day),
       budgetCycleFrequency: u.budget_cycle_frequency || 'MONTHLY',
+      notifyPartner: u.notify_partner !== undefined ? Boolean(u.notify_partner) : true,
+      notifyBills: u.notify_bills !== undefined ? Boolean(u.notify_bills) : true,
+      notifyBudgets: u.notify_budgets !== undefined ? Boolean(u.notify_budgets) : true,
       lastUsedAccountId: u.last_used_account_id,
       hasPin: Boolean(u.pin_hash),
       emailVerified: Boolean(u.email_verified_at),
@@ -903,6 +1212,9 @@ export function createLedgerDb(dbPath = ':memory:') {
     homeCurrencyCode,
     budgetCycleStartDay,
     budgetCycleFrequency,
+    notifyPartner,
+    notifyBills,
+    notifyBudgets,
   } = {}) {
     const user = getUser(userId);
     if (!user) throw new Error('User not found');
@@ -966,10 +1278,15 @@ export function createLedgerDb(dbPath = ':memory:') {
       nextCycleFrequency = budgetCycleFrequency;
     }
 
+    const nextNotifyPartner = notifyPartner !== undefined ? (notifyPartner ? 1 : 0) : (user.notifyPartner ? 1 : 0);
+    const nextNotifyBills = notifyBills !== undefined ? (notifyBills ? 1 : 0) : (user.notifyBills ? 1 : 0);
+    const nextNotifyBudgets = notifyBudgets !== undefined ? (notifyBudgets ? 1 : 0) : (user.notifyBudgets ? 1 : 0);
+
     db.prepare(`
       UPDATE users
       SET display_name = ?, avatar_color = ?, theme = ?, default_account_id = ?,
-          home_currency_code = ?, budget_cycle_start_day = ?, budget_cycle_frequency = ?
+          home_currency_code = ?, budget_cycle_start_day = ?, budget_cycle_frequency = ?,
+          notify_partner = ?, notify_bills = ?, notify_budgets = ?
       WHERE id = ?
     `).run(
       nextDisplayName,
@@ -979,6 +1296,9 @@ export function createLedgerDb(dbPath = ':memory:') {
       nextCurrency,
       nextStartDay,
       nextCycleFrequency,
+      nextNotifyPartner,
+      nextNotifyBills,
+      nextNotifyBudgets,
       userId
     );
     return getUser(userId);
@@ -1462,7 +1782,7 @@ export function createLedgerDb(dbPath = ':memory:') {
     occurredOn = new Date().toISOString().slice(0, 10),
     note = '',
     recurringRuleId = null,
-  }, scope = 'personal') {
+  }, scope = 'personal', { skipPartnerNotification = false } = {}) {
     if (!VALID_TX_TYPES.has(type)) {
       throw new TypeError(`Invalid transaction type: ${type}`);
     }
@@ -1578,7 +1898,9 @@ export function createLedgerDb(dbPath = ':memory:') {
         `).run(categoryId, ...sf.params);
       }
 
-      return getTransaction(userId, id, scope);
+      const created = getTransaction(userId, id, scope);
+      emitTransactionNotifications(userId, created, scope, { skipPartner: skipPartnerNotification });
+      return created;
     });
   }
 
@@ -2416,6 +2738,15 @@ export function createLedgerDb(dbPath = ':memory:') {
     joinHouseholdByCode,
     leaveHousehold,
     contributeToHousehold,
+    createNotification,
+    listNotifications,
+    markNotificationRead,
+    markAllNotificationsRead,
+    checkDueBillNotifications,
+    savePushSubscription,
+    deletePushSubscription,
+    deletePushSubscriptionByEndpoint,
+    listPushSubscriptions,
     updateUserProfile,
     updateUserSettings,
     changePassword,

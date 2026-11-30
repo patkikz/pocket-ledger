@@ -1,5 +1,6 @@
 import { state } from './state.js';
 import { fetchDashboard } from './dashboard.js';
+import { fetchNotifications } from './notifications.js';
 
 let eventSource = null;
 let refreshTimer = null;
@@ -11,11 +12,15 @@ function scheduleSyncRefresh() {
   refreshTimer = setTimeout(() => {
     if (state.user) {
       fetchDashboard().catch(() => {});
+      fetchNotifications().catch(() => {});
     }
   }, 150);
 }
 
 export function startRealtimeSync() {
+  if (state.user) {
+    fetchNotifications().catch(() => {});
+  }
   if (typeof EventSource === 'undefined') return;
   stopRealtimeSync();
 

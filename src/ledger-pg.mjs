@@ -342,6 +342,34 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       `ALTER TABLE ledger_entries ADD COLUMN IF NOT EXISTS household_id TEXT`,
       `ALTER TABLE recurring_rules DROP CONSTRAINT IF EXISTS recurring_rules_frequency_check`,
       `ALTER TABLE recurring_rules ADD CONSTRAINT recurring_rules_frequency_check CHECK (frequency IN ('MONTHLY', 'SEMI_MONTHLY', 'WEEKLY', 'YEARLY'))`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_partner BOOLEAN NOT NULL DEFAULT TRUE`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_bills BOOLEAN NOT NULL DEFAULT TRUE`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_budgets BOOLEAN NOT NULL DEFAULT TRUE`,
+      `CREATE TABLE IF NOT EXISTS notifications (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        household_id TEXT,
+        kind TEXT NOT NULL CHECK (kind IN ('PARTNER_ACTIVITY', 'DUE_BILL', 'BUDGET_ALERT')),
+        title TEXT NOT NULL,
+        body TEXT NOT NULL DEFAULT '',
+        link_view TEXT NOT NULL DEFAULT 'home',
+        link_scope TEXT NOT NULL DEFAULT 'personal',
+        dedup_key TEXT,
+        is_read BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(user_id, created_at DESC)`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedup ON notifications(user_id, dedup_key) WHERE dedup_key IS NOT NULL`,
+      `CREATE TABLE IF NOT EXISTS push_subscriptions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        endpoint TEXT NOT NULL UNIQUE,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        user_agent TEXT,
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id)`,
     ];
 
     const hasEmailVerifiedCol = await queryOne(
@@ -553,6 +581,246 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     };
   }
 
+  const NOTIF_CURRENCY_SYMBOLS = { USD: '$', PHP: '₱', EUR: '€', GBP: '£' };
+
+  function formatNotifMoney(amountMinor, currencyCode = 'USD') {
+    const sym = NOTIF_CURRENCY_SYMBOLS[currencyCode] || `${currencyCode} `;
+    const abs = Math.abs(Number(amountMinor) || 0);
+    const whole = Math.floor(abs / 100).toLocaleString('en-US');
+    const cents = String(abs % 100).padStart(2, '0');
+    return `${sym}${whole}.${cents}`;
+  }
+
+  async function createNotification(userId, {
+    householdId = null,
+    kind,
+    title,
+    body = '',
+    linkView = 'home',
+    linkScope = 'personal',
+    dedupKey = null,
+  }) {
+    const user = await getUser(userId);
+    if (!user) return null;
+    if (kind === 'PARTNER_ACTIVITY' && !user.notifyPartner) return null;
+    if (kind === 'DUE_BILL' && !user.notifyBills) return null;
+    if (kind === 'BUDGET_ALERT' && !user.notifyBudgets) return null;
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const inserted = await queryOne(`
+      INSERT INTO notifications (
+        id, user_id, household_id, kind, title, body, link_view, link_scope, dedup_key, is_read, created_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, FALSE, $10)
+      ON CONFLICT DO NOTHING
+      RETURNING id
+    `, [id, userId, householdId, kind, title, body, linkView, linkScope, dedupKey, now]);
+
+    if (!inserted) return null;
+    return {
+      id,
+      userId,
+      householdId,
+      kind,
+      title,
+      body,
+      linkView,
+      linkScope,
+      isRead: false,
+      createdAt: now,
+    };
+  }
+
+  async function listNotifications(userId, { limit = 30 } = {}) {
+    const safeLimit = Math.max(1, Math.min(100, Number(limit) || 30));
+    const rows = await queryAll(`
+      SELECT * FROM notifications
+      WHERE user_id = $1
+      ORDER BY created_at DESC
+      LIMIT $2
+    `, [userId, safeLimit]);
+
+    const unreadRow = await queryOne(`
+      SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = $1 AND is_read = FALSE
+    `, [userId]);
+
+    return {
+      items: rows.map((r) => ({
+        id: r.id,
+        userId: r.user_id,
+        householdId: r.household_id ?? null,
+        kind: r.kind,
+        title: r.title,
+        body: r.body,
+        linkView: r.link_view,
+        linkScope: r.link_scope,
+        isRead: Boolean(r.is_read),
+        createdAt: r.created_at,
+      })),
+      unreadCount: Number(unreadRow?.cnt ?? 0),
+    };
+  }
+
+  async function markNotificationRead(userId, notificationId) {
+    await query(`UPDATE notifications SET is_read = TRUE WHERE id = $1 AND user_id = $2`, [notificationId, userId]);
+    const unreadRow = await queryOne(`SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = $1 AND is_read = FALSE`, [userId]);
+    return { unreadCount: Number(unreadRow?.cnt ?? 0) };
+  }
+
+  async function markAllNotificationsRead(userId) {
+    await query(`UPDATE notifications SET is_read = TRUE WHERE user_id = $1 AND is_read = FALSE`, [userId]);
+    return { unreadCount: 0 };
+  }
+
+  async function savePushSubscription(userId, { endpoint, keys, userAgent = '' } = {}) {
+    if (!endpoint || typeof endpoint !== 'string') throw new TypeError('Push subscription endpoint is required');
+    if (!keys?.p256dh || !keys?.auth) throw new TypeError('Push subscription keys (p256dh, auth) are required');
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    await query(`
+      INSERT INTO push_subscriptions (id, user_id, endpoint, p256dh, auth, user_agent, created_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      ON CONFLICT(endpoint) DO UPDATE SET
+        user_id = EXCLUDED.user_id,
+        p256dh = EXCLUDED.p256dh,
+        auth = EXCLUDED.auth,
+        user_agent = EXCLUDED.user_agent
+    `, [id, userId, endpoint.trim(), String(keys.p256dh), String(keys.auth), String(userAgent || '').slice(0, 200), now]);
+    return { ok: true };
+  }
+
+  async function deletePushSubscription(userId, endpoint) {
+    if (!endpoint) return { deleted: false };
+    await query(`DELETE FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2`, [userId, String(endpoint).trim()]);
+    return { deleted: true };
+  }
+
+  async function deletePushSubscriptionByEndpoint(endpoint) {
+    if (!endpoint) return;
+    await query(`DELETE FROM push_subscriptions WHERE endpoint = $1`, [String(endpoint).trim()]);
+  }
+
+  async function listPushSubscriptions(userId) {
+    const rows = await queryAll(`SELECT * FROM push_subscriptions WHERE user_id = $1 ORDER BY created_at DESC`, [userId]);
+    return rows.map((r) => ({
+      id: r.id,
+      endpoint: r.endpoint,
+      keys: { p256dh: r.p256dh, auth: r.auth },
+      userAgent: r.user_agent || '',
+      createdAt: r.created_at,
+    }));
+  }
+
+  async function checkDueBillNotifications(userId, todayStr = new Date().toISOString().slice(0, 10)) {
+    const user = await getUser(userId);
+    if (!user || !user.notifyBills) return [];
+
+    const [y, m, d] = todayStr.split('-').map(Number);
+    const tomorrowStr = new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
+    const hh = await getUserHousehold(userId);
+
+    const created = [];
+    const rules = await queryAll(`
+      SELECT * FROM recurring_rules
+      WHERE is_active = TRUE
+        AND next_due_date <= $1
+        AND ((user_id = $2 AND household_id IS NULL)${hh ? ' OR household_id = $3' : ''})
+    `, hh ? [tomorrowStr, userId, hh.id] : [tomorrowStr, userId]);
+
+    for (const r of rules) {
+      const isHh = Boolean(r.household_id);
+      const currency = isHh && hh ? hh.currencyCode : user.homeCurrencyCode;
+      const amtStr = formatNotifMoney(r.default_amount_minor, currency);
+      const whenLabel = r.next_due_date < todayStr
+        ? 'Overdue'
+        : r.next_due_date === todayStr
+          ? 'Due today'
+          : 'Due tomorrow';
+      const notif = await createNotification(userId, {
+        householdId: r.household_id ?? null,
+        kind: 'DUE_BILL',
+        title: `${r.title} · ${whenLabel} (${amtStr})`,
+        body: isHh && hh ? `${hh.name} · Due Soon` : 'Personal · Due Soon',
+        linkView: 'home',
+        linkScope: isHh ? 'household' : 'personal',
+        dedupKey: `due:${r.id}:${r.next_due_date}`,
+      });
+      if (notif) created.push(notif);
+    }
+    return created;
+  }
+
+  async function emitTransactionNotifications(actorUserId, tx, scope, { skipPartner = false } = {}) {
+    if (!tx || tx.type === 'ADJUSTMENT') return;
+    const actor = await getUser(actorUserId);
+    if (!actor) return;
+    const actorName = actor.displayName || actor.email.split('@')[0];
+
+    if (scope === 'household' && tx.householdId && !skipPartner) {
+      const hh = await getUserHousehold(actorUserId);
+      const currency = hh?.currencyCode || actor.homeCurrencyCode;
+      const amtStr = formatNotifMoney(tx.amountMinor, currency);
+      const actionVerb = tx.type === 'INCOME' ? 'added income' : tx.type === 'REFUND' ? 'logged a refund of' : tx.type === 'TRANSFER' ? 'transferred' : 'logged';
+      const catPart = tx.categoryName ? ` in ${tx.categoryName}` : '';
+      const title = `${actorName} ${actionVerb} ${amtStr}${catPart}`;
+      const body = tx.note ? `${hh?.name || 'Household'} · ${tx.note}` : (hh?.name || 'Household');
+      const memberIds = await listHouseholdMemberIds(tx.householdId);
+      for (const memberId of memberIds) {
+        if (memberId !== actorUserId) {
+          await createNotification(memberId, {
+            householdId: tx.householdId,
+            kind: 'PARTNER_ACTIVITY',
+            title,
+            body,
+            linkView: 'home',
+            linkScope: 'household',
+          });
+        }
+      }
+    }
+
+    if (tx.type === 'EXPENSE' && tx.categoryId) {
+      const hh = scope === 'household' ? await getUserHousehold(actorUserId) : null;
+      const cat = await getCategory(actorUserId, tx.categoryId, scope);
+      if (cat && cat.kind === 'EXPENSE' && cat.monthlyCapMinor && cat.monthlyCapMinor > 0) {
+        const cycleStartDay = hh ? hh.budgetCycleStartDay : actor.budgetCycleStartDay;
+        const cycleFrequency = hh ? hh.budgetCycleFrequency : actor.budgetCycleFrequency;
+        const { cycleStart, cycleEnd } = getBudgetCycleWindow(tx.occurredOn, cycleStartDay, cycleFrequency);
+        const resolved = await resolveScope(actorUserId, scope);
+        const sf = scopeFilter(resolved);
+        const spendRow = await queryOne(`
+          SELECT
+            COALESCE(SUM(CASE WHEN type = 'EXPENSE' THEN amount_minor ELSE 0 END), 0) -
+            COALESCE(SUM(CASE WHEN type = 'REFUND' THEN amount_minor ELSE 0 END), 0) AS net_minor
+          FROM transactions
+          WHERE ${sf.sql} AND category_id = $${sf.nextIdx} AND voided_at IS NULL
+            AND occurred_on >= $${sf.nextIdx + 1} AND occurred_on <= $${sf.nextIdx + 2} AND type IN ('EXPENSE', 'REFUND')
+        `, [...sf.params, cat.id, cycleStart, cycleEnd]);
+
+        const netMinor = Number(spendRow?.net_minor ?? 0);
+        const pct = Math.round((netMinor / cat.monthlyCapMinor) * 100);
+        if (pct >= 80) {
+          const threshold = pct >= 100 ? 100 : 80;
+          const label = threshold === 100
+            ? `${cat.name} hit ${pct}% (over budget)`
+            : `${cat.name} reached ${pct}% of cap`;
+          const targets = scope === 'household' && hh ? await listHouseholdMemberIds(hh.id) : [actorUserId];
+          for (const targetId of targets) {
+            await createNotification(targetId, {
+              householdId: hh?.id ?? null,
+              kind: 'BUDGET_ALERT',
+              title: label,
+              body: hh ? `${hh.name} · Monthly Budgets` : 'Personal · Monthly Budgets',
+              linkView: 'home',
+              linkScope: scope,
+              dedupKey: `cap:${cat.id}:${cycleStart}:${threshold}`,
+            });
+          }
+        }
+      }
+    }
+  }
+
   async function joinHouseholdByCode(userId, rawCode) {
     const existing = await getUserHousehold(userId);
     if (existing) {
@@ -589,7 +857,24 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
         UPDATE household_invites SET used_at = $1, used_by = $2 WHERE id = $3
       `, [now, userId, invite.id]);
 
-      return getUserHousehold(userId);
+      const hh = await getUserHousehold(userId);
+      const joiner = await getUser(userId);
+      const joinerName = joiner?.displayName || joiner?.email?.split('@')[0] || 'Your partner';
+      const memberIds = await listHouseholdMemberIds(invite.household_id);
+      for (const memberId of memberIds) {
+        if (memberId !== userId) {
+          await createNotification(memberId, {
+            householdId: invite.household_id,
+            kind: 'PARTNER_ACTIVITY',
+            title: `${joinerName} joined ${hh?.name || 'your household'}`,
+            body: 'Household · Tap to view shared budget',
+            linkView: 'home',
+            linkScope: 'household',
+          });
+        }
+      }
+
+      return hh;
     });
   }
 
@@ -673,7 +958,24 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
         categoryId: hhCat.id,
         occurredOn,
         note: cleanNote || 'Household Contribution',
-      }, 'household');
+      }, 'household', { skipPartnerNotification: true });
+
+      const actor = await getUser(userId);
+      const actorName = actor?.displayName || actor?.email?.split('@')[0] || 'Your partner';
+      const amtStr = formatNotifMoney(amountMinor, hh.currencyCode || actor?.homeCurrencyCode);
+      const memberIds = await listHouseholdMemberIds(hh.id);
+      for (const memberId of memberIds) {
+        if (memberId !== userId) {
+          await createNotification(memberId, {
+            householdId: hh.id,
+            kind: 'PARTNER_ACTIVITY',
+            title: `${actorName} contributed ${amtStr} to ${hh.name}`,
+            body: cleanNote || 'Personal → Household contribution',
+            linkView: 'home',
+            linkScope: 'household',
+          });
+        }
+      }
 
       return { personalTransaction, householdTransaction };
     });
@@ -722,6 +1024,9 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       homeCurrencyCode: u.home_currency_code,
       budgetCycleStartDay: Number(u.budget_cycle_start_day),
       budgetCycleFrequency: u.budget_cycle_frequency || 'MONTHLY',
+      notifyPartner: u.notify_partner !== undefined ? Boolean(u.notify_partner) : true,
+      notifyBills: u.notify_bills !== undefined ? Boolean(u.notify_bills) : true,
+      notifyBudgets: u.notify_budgets !== undefined ? Boolean(u.notify_budgets) : true,
       lastUsedAccountId: u.last_used_account_id,
       hasPin: Boolean(u.pin_hash),
       emailVerified: Boolean(u.email_verified_at),
@@ -858,6 +1163,9 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     homeCurrencyCode,
     budgetCycleStartDay,
     budgetCycleFrequency,
+    notifyPartner,
+    notifyBills,
+    notifyBudgets,
   } = {}) {
     const user = await getUser(userId);
     if (!user) throw new Error('User not found');
@@ -921,11 +1229,16 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       nextCycleFrequency = budgetCycleFrequency;
     }
 
+    const nextNotifyPartner = notifyPartner !== undefined ? Boolean(notifyPartner) : Boolean(user.notifyPartner);
+    const nextNotifyBills = notifyBills !== undefined ? Boolean(notifyBills) : Boolean(user.notifyBills);
+    const nextNotifyBudgets = notifyBudgets !== undefined ? Boolean(notifyBudgets) : Boolean(user.notifyBudgets);
+
     await query(`
       UPDATE users
       SET display_name = $1, avatar_color = $2, theme = $3, default_account_id = $4,
-          home_currency_code = $5, budget_cycle_start_day = $6, budget_cycle_frequency = $7
-      WHERE id = $8
+          home_currency_code = $5, budget_cycle_start_day = $6, budget_cycle_frequency = $7,
+          notify_partner = $8, notify_bills = $9, notify_budgets = $10
+      WHERE id = $11
     `, [
       nextDisplayName,
       nextAvatarColor,
@@ -934,6 +1247,9 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       nextCurrency,
       nextStartDay,
       nextCycleFrequency,
+      nextNotifyPartner,
+      nextNotifyBills,
+      nextNotifyBudgets,
       userId,
     ]);
     return getUser(userId);
@@ -1457,7 +1773,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     occurredOn = new Date().toISOString().slice(0, 10),
     note = '',
     recurringRuleId = null,
-  }, scope = 'personal') {
+  }, scope = 'personal', { skipPartnerNotification = false } = {}) {
     if (!VALID_TX_TYPES.has(type)) throw new TypeError(`Invalid transaction type: ${type}`);
 
     if (type === 'ADJUSTMENT') {
@@ -1544,7 +1860,9 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
         `, [categoryId, ...sf.params]);
       }
 
-      return getTransaction(userId, id, scope);
+      const created = await getTransaction(userId, id, scope);
+      await emitTransactionNotifications(userId, created, scope, { skipPartner: skipPartnerNotification });
+      return created;
     });
   }
 
@@ -2227,6 +2545,15 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     joinHouseholdByCode,
     leaveHousehold,
     contributeToHousehold,
+    createNotification,
+    listNotifications,
+    markNotificationRead,
+    markAllNotificationsRead,
+    checkDueBillNotifications,
+    savePushSubscription,
+    deletePushSubscription,
+    deletePushSubscriptionByEndpoint,
+    listPushSubscriptions,
     updateUserProfile,
     updateUserSettings,
     changePassword,
