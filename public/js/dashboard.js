@@ -1,6 +1,7 @@
 import { state, formatMoney, showToast, apiFetch, handleActionError, getTodayIsoDate, withScope } from './state.js';
 import { renderProfile } from './profile.js';
 import { maybeShowOnboarding } from './onboarding.js';
+import { markLocalDashboardFresh } from './realtime.js';
 
 let onActivityInvalidate = null;
 
@@ -455,6 +456,7 @@ export function renderAll() {
 
 export function applyDashboardData(data) {
   if (!data) return;
+  markLocalDashboardFresh();
   state.dashboard = data;
   state.user = data.user;
   state.currencyCode = (data.scope === 'household' && data.household?.currencyCode)
@@ -483,6 +485,7 @@ export function applyDashboardData(data) {
 }
 
 export async function fetchDashboard() {
+  markLocalDashboardFresh();
   const res = await apiFetch(`/api/dashboard?date=${encodeURIComponent(state.referenceDate)}`, {
     cache: 'no-store',
   });

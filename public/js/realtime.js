@@ -6,14 +6,20 @@ let eventSource = null;
 let refreshTimer = null;
 let reconnectTimer = null;
 let fallbackPollTimer = null;
+let lastLocalFreshAt = 0;
 
-function scheduleSyncRefresh() {
+export function markLocalDashboardFresh() {
+  lastLocalFreshAt = Date.now();
+}
+
+function scheduleSyncRefresh({ force = false } = {}) {
   clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => {
-    if (state.user) {
+    if (!state.user) return;
+    if (force || Date.now() - lastLocalFreshAt >= 1500) {
       fetchDashboard().catch(() => {});
-      fetchNotifications().catch(() => {});
     }
+    fetchNotifications().catch(() => {});
   }, 150);
 }
 
@@ -59,16 +65,13 @@ export function stopRealtimeSync() {
 
 export function initRealtimeWakeRefresh() {
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && state.user) {
-      scheduleSyncRefresh();
-      if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
-        startRealtimeSync();
-      }
-    }
-  });
-  window.addEventListener('focus', () => {
-    if (state.user) {
-      scheduleSyncRefresh();
+    if (document.visibilityState !== 'visible' || !state.user) return;
+    const sseOpen = eventSource && eventSource.readyState === EventSource.OPEN;
+    if (!sseOpen) {
+      startRealtimeSync();
+      scheduleSyncRefresh({ force: true });
+    } else if (Date.now() - lastLocalFreshAt >= 30_000) {
+      scheduleSyncRefresh({ force: true });
     }
   });
 }

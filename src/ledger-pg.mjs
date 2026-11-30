@@ -754,15 +754,17 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     return created;
   }
 
-  async function emitTransactionNotifications(actorUserId, tx, scope, { skipPartner = false } = {}) {
+  async function emitTransactionNotifications(actorUserId, tx, scope, { skipPartner = false, resolved: preResolved = null, cat: preCat = null } = {}) {
     if (!tx || tx.type === 'ADJUSTMENT') return;
-    const needHousehold = scope === 'household' && (tx.householdId && !skipPartner || (tx.type === 'EXPENSE' && tx.categoryId));
-    const needCategory = tx.type === 'EXPENSE' && tx.categoryId;
-    const [actor, hh, cat] = await Promise.all([
+    const needHousehold = scope === 'household' && !preResolved?.household && (tx.householdId && !skipPartner || (tx.type === 'EXPENSE' && tx.categoryId));
+    const needCategory = tx.type === 'EXPENSE' && tx.categoryId && !preCat;
+    const [actor, fetchedHh, fetchedCat] = await Promise.all([
       getUser(actorUserId),
       needHousehold ? getUserHousehold(actorUserId) : Promise.resolve(null),
       needCategory ? getCategory(actorUserId, tx.categoryId, scope) : Promise.resolve(null),
     ]);
+    const hh = preResolved?.household || fetchedHh;
+    const cat = preCat || fetchedCat;
     if (!actor) return;
     const actorName = actor.displayName || actor.email.split('@')[0];
 
@@ -790,12 +792,12 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       );
     }
 
-    if (needCategory) {
+    if (tx.type === 'EXPENSE' && tx.categoryId) {
       if (cat && cat.kind === 'EXPENSE' && cat.monthlyCapMinor && cat.monthlyCapMinor > 0) {
         const cycleStartDay = hh ? hh.budgetCycleStartDay : actor.budgetCycleStartDay;
         const cycleFrequency = hh ? hh.budgetCycleFrequency : actor.budgetCycleFrequency;
         const { cycleStart, cycleEnd } = getBudgetCycleWindow(tx.occurredOn, cycleStartDay, cycleFrequency);
-        const resolved = await resolveScope(actorUserId, scope);
+        const resolved = preResolved || await resolveScope(actorUserId, scope);
         const sf = scopeFilter(resolved);
         const spendRow = await queryOne(`
           SELECT
@@ -1803,22 +1805,35 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     const resolved = await resolveScope(userId, scope);
 
     return runInTransaction(async () => {
-      await requireOwnedAccount(userId, accountId, 'Source account', scope);
       const now = new Date().toISOString();
+      let verifiedCat = null;
 
       if (type === 'TRANSFER') {
         if (!transferDestinationAccountId) throw new Error('TRANSFER requires transferDestinationAccountId');
         if (transferDestinationAccountId === accountId) throw new Error('TRANSFER source and destination accounts must be different');
         if (categoryId !== null && categoryId !== undefined) throw new Error('TRANSFER must not carry a categoryId');
-        await requireOwnedAccount(userId, transferDestinationAccountId, 'Destination account', scope);
+        await Promise.all([
+          requireOwnedAccount(userId, accountId, 'Source account', scope),
+          requireOwnedAccount(userId, transferDestinationAccountId, 'Destination account', scope),
+        ]);
       } else if (type === 'EXPENSE' || type === 'REFUND') {
         if (!categoryId) throw new Error(`${type} requires a categoryId`);
-        const cat = await requireOwnedCategory(userId, categoryId, scope);
+        const [, cat] = await Promise.all([
+          requireOwnedAccount(userId, accountId, 'Source account', scope),
+          requireOwnedCategory(userId, categoryId, scope),
+        ]);
         if (cat.kind !== 'EXPENSE') throw new Error(`${type} must use an EXPENSE category (got ${cat.kind})`);
+        verifiedCat = cat;
       } else if (type === 'INCOME') {
         if (!categoryId) throw new Error('INCOME requires a categoryId');
-        const cat = await requireOwnedCategory(userId, categoryId, scope);
+        const [, cat] = await Promise.all([
+          requireOwnedAccount(userId, accountId, 'Source account', scope),
+          requireOwnedCategory(userId, categoryId, scope),
+        ]);
         if (cat.kind !== 'INCOME') throw new Error(`INCOME must use an INCOME category (got ${cat.kind})`);
+        verifiedCat = cat;
+      } else {
+        await requireOwnedAccount(userId, accountId, 'Source account', scope);
       }
 
       await query(`
@@ -1878,7 +1893,11 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       }
 
       const created = await getTransaction(userId, id, scope);
-      await emitTransactionNotifications(userId, created, scope, { skipPartner: skipPartnerNotification });
+      await emitTransactionNotifications(userId, created, scope, {
+        skipPartner: skipPartnerNotification,
+        resolved,
+        cat: verifiedCat,
+      });
       return created;
     });
   }
@@ -2001,7 +2020,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       return {
         adjusted: true,
         deltaMinor,
-        account: await getAccount(userId, accountId, scope),
+        account: { ...acc, cachedBalanceMinor: actualBalanceMinor },
         transaction: tx,
       };
     });

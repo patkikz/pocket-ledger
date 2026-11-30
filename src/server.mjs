@@ -627,7 +627,8 @@ export function createAppHandler({
         if (!session || !user) {
           return sendJson(res, 200, { authenticated: false, user: null, demoEnabled });
         }
-        const renewal = await ledger.renewSessionIfNeeded(session.id);
+        const shouldRenew = Date.parse(session.expiresAt) - Date.now() < 15 * 24 * 60 * 60 * 1000;
+        const renewal = shouldRenew ? await ledger.renewSessionIfNeeded(session.id) : null;
         const extraHeaders = renewal?.renewed ? { 'set-cookie': buildSessionCookie(rawToken, req) } : {};
         return sendJson(res, 200, { authenticated: true, user, demoEnabled }, extraHeaders);
       }
@@ -639,7 +640,8 @@ export function createAppHandler({
           return sendJson(res, 401, { error: 'Authentication required' });
         }
         const userId = session.userId;
-        const renewal = await ledger.renewSessionIfNeeded(session.id);
+        const shouldRenew = Date.parse(session.expiresAt) - Date.now() < 15 * 24 * 60 * 60 * 1000;
+        const renewal = shouldRenew ? await ledger.renewSessionIfNeeded(session.id) : null;
         const authHeaders = renewal?.renewed ? { 'set-cookie': buildSessionCookie(rawToken, req) } : {};
         const replyJson = (statusCode, payload) => sendJson(res, statusCode, payload, authHeaders);
 
@@ -876,7 +878,7 @@ export function createAppHandler({
             body.note || 'Weekly Desktop Balance Reconciliation',
             scope
           );
-          await notifyScope(userId, 'account_reconciled', scope);
+          void notifyScope(userId, 'account_reconciled', scope).catch(() => {});
           return replyJson(200, result);
         }
 
