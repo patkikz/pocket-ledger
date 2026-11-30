@@ -339,6 +339,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       `ALTER TABLE categories ADD COLUMN IF NOT EXISTS household_id TEXT`,
       `ALTER TABLE recurring_rules ADD COLUMN IF NOT EXISTS household_id TEXT`,
       `ALTER TABLE transactions ADD COLUMN IF NOT EXISTS household_id TEXT`,
+      `ALTER TABLE transactions ADD COLUMN IF NOT EXISTS linked_transaction_id TEXT`,
       `ALTER TABLE ledger_entries ADD COLUMN IF NOT EXISTS household_id TEXT`,
       `ALTER TABLE recurring_rules DROP CONSTRAINT IF EXISTS recurring_rules_frequency_check`,
       `ALTER TABLE recurring_rules ADD CONSTRAINT recurring_rules_frequency_check CHECK (frequency IN ('MONTHLY', 'SEMI_MONTHLY', 'WEEKLY', 'YEARLY'))`,
@@ -959,6 +960,11 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
         occurredOn,
         note: cleanNote || 'Household Contribution',
       }, 'household', { skipPartnerNotification: true });
+
+      await query(`UPDATE transactions SET linked_transaction_id = $1 WHERE id = $2`, [householdTransaction.id, personalTransaction.id]);
+      await query(`UPDATE transactions SET linked_transaction_id = $1 WHERE id = $2`, [personalTransaction.id, householdTransaction.id]);
+      personalTransaction.linkedTransactionId = householdTransaction.id;
+      householdTransaction.linkedTransactionId = personalTransaction.id;
 
       const actor = await getUser(userId);
       const actorName = actor?.displayName || actor?.email?.split('@')[0] || 'Your partner';
@@ -1760,6 +1766,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       voidedAt: row.voided_at,
+      linkedTransactionId: row.linked_transaction_id ?? null,
     };
   }
 
@@ -1884,6 +1891,18 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       await recalculateAccountBalance(userId, tx.accountId);
       if (tx.transferDestinationAccountId) {
         await recalculateAccountBalance(userId, tx.transferDestinationAccountId);
+      }
+
+      if (tx.linkedTransactionId) {
+        const linked = await queryOne(`SELECT id, account_id, transfer_destination_account_id, voided_at FROM transactions WHERE id = $1`, [tx.linkedTransactionId]);
+        if (linked && !linked.voided_at) {
+          await query(`UPDATE transactions SET voided_at = $1, updated_at = $2 WHERE id = $3`, [now, now, linked.id]);
+          await query(`UPDATE ledger_entries SET voided_at = $1 WHERE transaction_id = $2`, [now, linked.id]);
+          await recalculateAccountBalance(userId, linked.account_id);
+          if (linked.transfer_destination_account_id) {
+            await recalculateAccountBalance(userId, linked.transfer_destination_account_id);
+          }
+        }
       }
       return getTransaction(userId, transactionId, scope);
     });

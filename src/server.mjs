@@ -795,7 +795,12 @@ export function createAppHandler({
           const txId = voidMatch[1];
           try {
             const voided = await ledger.voidTransaction(userId, txId, scope);
-            await notifyScope(userId, 'transaction_voided', scope);
+            if (voided.linkedTransactionId) {
+              await notifyScope(userId, 'transaction_voided', 'personal');
+              await notifyScope(userId, 'transaction_voided', 'household');
+            } else {
+              await notifyScope(userId, 'transaction_voided', scope);
+            }
             return replyJson(200, { transaction: voided });
           } catch (err) {
             return replyJson(403, { error: err.message });
@@ -1158,9 +1163,11 @@ export function createAppHandler({
         '/activity',
         '/profile',
         '/profile/preferences',
+        '/profile/notifications',
         '/profile/security',
         '/account',
         '/account/preferences',
+        '/account/notifications',
         '/account/security',
       ]);
       const safePath = SPA_ROUTES.has(url.pathname) ? '/index.html' : url.pathname;

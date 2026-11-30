@@ -255,6 +255,31 @@ test('Household workspace: create, invite, join, pool 15th/30th salaries with au
   assert.equal(hhAfterContrib.json().safeToSpendMinor, 4175000);
   assert.ok(hhAfterContrib.json().integrityAudits.every((a) => a.isValid && a.driftMinor === 0));
 
+  // Voiding the Personal side of the contribution reverses BOTH Personal and Household balances
+  const personalTxId = contribRes.json().personalTransaction.id;
+  const voidContribRes = await invokeHandler(handler, {
+    method: 'POST',
+    url: `/api/transactions/${personalTxId}/void?scope=personal`,
+    headers: { cookie: patCookie },
+  });
+  assert.equal(voidContribRes.status, 200);
+
+  const patPersonalReverted = await invokeHandler(handler, {
+    method: 'GET',
+    url: '/api/dashboard?scope=personal&date=2026-11-15',
+    headers: { cookie: patCookie },
+  });
+  assert.equal(patPersonalReverted.json().safeToSpendMinor, 100000);
+  assert.ok(patPersonalReverted.json().integrityAudits.every((a) => a.isValid && a.driftMinor === 0));
+
+  const hhReverted = await invokeHandler(handler, {
+    method: 'GET',
+    url: '/api/dashboard?scope=household&date=2026-11-15',
+    headers: { cookie: wifeCookie },
+  });
+  assert.equal(hhReverted.json().safeToSpendMinor, 4150000);
+  assert.ok(hhReverted.json().integrityAudits.every((a) => a.isValid && a.driftMinor === 0));
+
   // Outsider cannot contribute to Pat's household
   const outsiderContrib = await invokeHandler(handler, {
     method: 'POST',

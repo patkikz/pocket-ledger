@@ -103,6 +103,7 @@ export function parseRoute(pathname = window.location.pathname) {
   if (clean === '/accounts') return { viewName: 'accounts', accountTab: 'preferences' };
   if (clean === '/activity') return { viewName: 'history', accountTab: 'preferences' };
   if (clean === '/profile/security' || clean === '/account/security') return { viewName: 'profile', accountTab: 'security' };
+  if (clean === '/profile/notifications' || clean === '/account/notifications') return { viewName: 'profile', accountTab: 'notifications' };
   if (clean === '/profile' || clean === '/profile/preferences' || clean === '/account' || clean === '/account/preferences') {
     return { viewName: 'profile', accountTab: 'preferences' };
   }
@@ -112,7 +113,11 @@ export function parseRoute(pathname = window.location.pathname) {
 export function buildRoutePath(viewName, accountTab = 'preferences') {
   if (viewName === 'accounts') return '/accounts';
   if (viewName === 'history') return '/activity';
-  if (viewName === 'profile') return accountTab === 'security' ? '/profile/security' : '/profile';
+  if (viewName === 'profile') {
+    if (accountTab === 'security') return '/profile/security';
+    if (accountTab === 'notifications') return '/profile/notifications';
+    return '/profile';
+  }
   return '/';
 }
 

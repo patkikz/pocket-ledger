@@ -328,6 +328,10 @@ export function createLedgerDb(dbPath = ':memory:') {
       db.exec(`ALTER TABLE ${tbl} ADD COLUMN household_id TEXT`);
     }
   }
+  const txCols = db.prepare(`PRAGMA table_info(transactions)`).all();
+  if (!txCols.some((col) => col.name === 'linked_transaction_id')) {
+    db.exec(`ALTER TABLE transactions ADD COLUMN linked_transaction_id TEXT`);
+  }
 
   const rrMaster = db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'recurring_rules'`).get();
   if (rrMaster?.sql && !rrMaster.sql.includes('SEMI_MONTHLY')) {
@@ -953,6 +957,11 @@ export function createLedgerDb(dbPath = ':memory:') {
         occurredOn,
         note: cleanNote || 'Household Contribution',
       }, 'household', { skipPartnerNotification: true });
+
+      db.prepare(`UPDATE transactions SET linked_transaction_id = ? WHERE id = ?`).run(householdTransaction.id, personalTransaction.id);
+      db.prepare(`UPDATE transactions SET linked_transaction_id = ? WHERE id = ?`).run(personalTransaction.id, householdTransaction.id);
+      personalTransaction.linkedTransactionId = householdTransaction.id;
+      householdTransaction.linkedTransactionId = personalTransaction.id;
 
       const actor = getUser(userId);
       const actorName = actor?.displayName || actor?.email?.split('@')[0] || 'Your partner';
@@ -1951,6 +1960,7 @@ export function createLedgerDb(dbPath = ':memory:') {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       voidedAt: row.voided_at,
+      linkedTransactionId: row.linked_transaction_id ?? null,
     };
   }
 
@@ -1974,6 +1984,18 @@ export function createLedgerDb(dbPath = ':memory:') {
       recalculateAccountBalance(userId, tx.accountId);
       if (tx.transferDestinationAccountId) {
         recalculateAccountBalance(userId, tx.transferDestinationAccountId);
+      }
+
+      if (tx.linkedTransactionId) {
+        const linked = db.prepare(`SELECT id, account_id, transfer_destination_account_id, voided_at FROM transactions WHERE id = ?`).get(tx.linkedTransactionId);
+        if (linked && !linked.voided_at) {
+          db.prepare(`UPDATE transactions SET voided_at = ?, updated_at = ? WHERE id = ?`).run(now, now, linked.id);
+          db.prepare(`UPDATE ledger_entries SET voided_at = ? WHERE transaction_id = ?`).run(now, linked.id);
+          recalculateAccountBalance(userId, linked.account_id);
+          if (linked.transfer_destination_account_id) {
+            recalculateAccountBalance(userId, linked.transfer_destination_account_id);
+          }
+        }
       }
 
       return getTransaction(userId, transactionId, scope);
