@@ -283,6 +283,19 @@ export function createAppHandler({
     heartbeatTimer.unref();
   }
 
+  const lastDueBillCheckByUser = new Map();
+
+  async function resolveAuthSession(rawToken) {
+    if (!rawToken) return { session: null, user: null };
+    if (ledger.getSessionAndUser) {
+      const result = await ledger.getSessionAndUser(rawToken);
+      return result || { session: null, user: null };
+    }
+    const session = await ledger.getSessionByToken(rawToken);
+    const user = session ? await ledger.getUser(session.userId) : null;
+    return { session, user };
+  }
+
   const handler = async (req, res) => {
     res._req = req;
     try {
@@ -622,8 +635,7 @@ export function createAppHandler({
       }
 
       if (req.method === 'GET' && url.pathname === '/api/auth/me') {
-        const session = rawToken ? await ledger.getSessionByToken(rawToken) : null;
-        const user = session ? await ledger.getUser(session.userId) : null;
+        const { session, user } = await resolveAuthSession(rawToken);
         if (!session || !user) {
           return sendJson(res, 200, { authenticated: false, user: null, demoEnabled });
         }
@@ -634,8 +646,7 @@ export function createAppHandler({
       }
 
       if (url.pathname.startsWith('/api/')) {
-        const session = rawToken ? await ledger.getSessionByToken(rawToken) : null;
-        const user = session ? await ledger.getUser(session.userId) : null;
+        const { session, user } = await resolveAuthSession(rawToken);
         if (!session || !user) {
           return sendJson(res, 401, { error: 'Authentication required' });
         }
@@ -675,7 +686,7 @@ export function createAppHandler({
         if (req.method === 'GET' && url.pathname === '/api/dashboard') {
           const scope = getRequestScope(url);
           const refDate = url.searchParams.get('date') || new Date().toISOString().slice(0, 10);
-          const dash = await ledger.getCycleDashboard(userId, refDate, scope);
+          const dash = await ledger.getCycleDashboard(userId, refDate, scope, { user });
           const integrityAudits = ledger.verifyAllAccountsIntegrity
             ? await ledger.verifyAllAccountsIntegrity(userId, scope, dash.accounts)
             : await Promise.all(
@@ -710,7 +721,7 @@ export function createAppHandler({
             note: body.note || '',
           }, scope);
 
-          const dash = await ledger.getCycleDashboard(userId, tx.occurredOn, scope);
+          const dash = await ledger.getCycleDashboard(userId, tx.occurredOn, scope, { user });
           const catSummary = dash.categories.find((c) => c.id === tx.categoryId);
           void notifyScope(userId, 'transaction_created', scope).catch(() => {});
           if (scope === 'household') void pushLatestToPeers(userId);
@@ -822,6 +833,7 @@ export function createAppHandler({
               nextDueDate: body.nextDueDate,
               isActive: body.isActive,
             }, scope);
+            lastDueBillCheckByUser.clear();
             await notifyScope(userId, 'recurring_updated', scope);
             return replyJson(200, { rule });
           } catch (err) {
@@ -935,6 +947,7 @@ export function createAppHandler({
             frequency: body.frequency || 'MONTHLY',
             nextDueDate: body.nextDueDate,
           }, scope);
+          lastDueBillCheckByUser.clear();
           await notifyScope(userId, 'recurring_created', scope);
           return replyJson(201, { rule });
         }
@@ -1128,9 +1141,14 @@ export function createAppHandler({
         }
 
         if (req.method === 'GET' && url.pathname === '/api/notifications') {
-          const dueCreated = await ledger.checkDueBillNotifications(userId);
-          for (const n of dueCreated) {
-            void pushService.sendToUser(ledger, userId, { title: n.title, body: n.body, url: '/', tag: 'pl-due-bill' });
+          const nowMs = Date.now();
+          const lastCheck = lastDueBillCheckByUser.get(userId) || 0;
+          if (nowMs - lastCheck >= 5 * 60 * 1000) {
+            lastDueBillCheckByUser.set(userId, nowMs);
+            const dueCreated = await ledger.checkDueBillNotifications(userId);
+            for (const n of dueCreated) {
+              void pushService.sendToUser(ledger, userId, { title: n.title, body: n.body, url: '/', tag: 'pl-due-bill' });
+            }
           }
           const limit = Number(url.searchParams.get('limit') || 30);
           const result = await ledger.listNotifications(userId, { limit });

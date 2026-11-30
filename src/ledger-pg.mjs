@@ -18,20 +18,29 @@ const STARTER_CATEGORIES = [
   { name: 'Income / Paycheck', kind: 'INCOME', monthlyCapMinor: null, icon: 'briefcase', color: '#14b8a6' },
 ];
 
-function hashPassword(password) {
+function scryptAsync(password, salt, keylen) {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, keylen, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    });
+  });
+}
+
+async function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  const derived = (await scryptAsync(password, salt, 64)).toString('hex');
   return `${salt}:${derived}`;
 }
 
-function verifyPassword(password, storedHash) {
+async function verifyPassword(password, storedHash) {
   if (!storedHash || typeof storedHash !== 'string') return false;
   const parts = storedHash.split(':');
   if (parts.length !== 2) return false;
   const [salt, keyHex] = parts;
   if (!salt || !keyHex) return false;
   const expected = Buffer.from(keyHex, 'hex');
-  const actual = crypto.scryptSync(password, salt, 64);
+  const actual = await scryptAsync(password, salt, 64);
   if (expected.length !== actual.length) return false;
   return crypto.timingSafeEqual(expected, actual);
 }
@@ -344,6 +353,13 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       `ALTER TABLE transactions ADD COLUMN IF NOT EXISTS household_id TEXT`,
       `ALTER TABLE transactions ADD COLUMN IF NOT EXISTS linked_transaction_id TEXT`,
       `ALTER TABLE ledger_entries ADD COLUMN IF NOT EXISTS household_id TEXT`,
+      `CREATE INDEX IF NOT EXISTS idx_accounts_household ON accounts(household_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_categories_household ON categories(household_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_transactions_household_date ON transactions(household_id, occurred_on)`,
+      `CREATE INDEX IF NOT EXISTS idx_ledger_entries_household ON ledger_entries(household_id, account_id, voided_at)`,
+      `CREATE INDEX IF NOT EXISTS idx_recurring_rules_user ON recurring_rules(user_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_recurring_rules_household ON recurring_rules(household_id)`,
+      `CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users (LOWER(email))`,
       `ALTER TABLE recurring_rules DROP CONSTRAINT IF EXISTS recurring_rules_frequency_check`,
       `ALTER TABLE recurring_rules ADD CONSTRAINT recurring_rules_frequency_check CHECK (frequency IN ('MONTHLY', 'SEMI_MONTHLY', 'WEEKLY', 'YEARLY'))`,
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS notify_partner BOOLEAN NOT NULL DEFAULT TRUE`,
@@ -1029,8 +1045,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     return cat;
   }
 
-  async function getUser(userId) {
-    const u = await queryOne(`SELECT * FROM users WHERE id = $1`, [userId]);
+  function formatUserRow(u) {
     if (!u) return null;
     return {
       id: u.id,
@@ -1052,6 +1067,11 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     };
   }
 
+  async function getUser(userId) {
+    const u = await queryOne(`SELECT * FROM users WHERE id = $1`, [userId]);
+    return formatUserRow(u);
+  }
+
   async function createUser({ id = crypto.randomUUID(), email, homeCurrencyCode = 'USD', budgetCycleStartDay = 1, password = null, emailVerified = true }) {
     if (!email || typeof email !== 'string') throw new TypeError('Valid user email is required');
     const normalizedEmail = email.trim().toLowerCase();
@@ -1059,7 +1079,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     if (!Number.isInteger(budgetCycleStartDay) || budgetCycleStartDay < 1 || budgetCycleStartDay > 28) {
       throw new RangeError('budgetCycleStartDay must be an integer between 1 and 28');
     }
-    const passwordHash = password !== null && password !== undefined ? hashPassword(password) : null;
+    const passwordHash = password !== null && password !== undefined ? await hashPassword(password) : null;
     const now = new Date().toISOString();
     const verifiedAt = emailVerified ? now : null;
     await query(`
@@ -1098,9 +1118,28 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
         budgetCycleStartDay,
         emailVerified,
       });
-      for (const cat of STARTER_CATEGORIES) {
-        await createCategory(user.id, cat);
-      }
+      const now = new Date().toISOString();
+      const valuesSql = [];
+      const params = [];
+      STARTER_CATEGORIES.forEach((cat, idx) => {
+        const base = idx * 9;
+        valuesSql.push(`($${base + 1}, $${base + 2}, NULL, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}, 0, $${base + 8}, FALSE, $${base + 9})`);
+        params.push(
+          crypto.randomUUID(),
+          user.id,
+          cat.name,
+          cat.kind,
+          cat.monthlyCapMinor ?? null,
+          cat.icon || 'tag',
+          cat.color || '#6366f1',
+          idx + 1,
+          now
+        );
+      });
+      await query(`
+        INSERT INTO categories (id, user_id, household_id, name, kind, monthly_cap_minor, icon, color, usage_count, sort_order, is_archived, created_at)
+        VALUES ${valuesSql.join(', ')}
+      `, params);
       return user;
     });
   }
@@ -1111,14 +1150,14 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     if (!normalizedEmail || !password) return null;
     const row = await queryOne(`SELECT * FROM users WHERE LOWER(email) = $1`, [normalizedEmail]);
     if (!row || !row.password_hash) return null;
-    if (!verifyPassword(password, row.password_hash)) return null;
+    if (!(await verifyPassword(password, row.password_hash))) return null;
     if (!row.email_verified_at) {
       const err = new Error('Please confirm your email address before signing in.');
       err.code = 'EMAIL_NOT_VERIFIED';
       err.statusCode = 403;
       throw err;
     }
-    return getUser(row.id);
+    return formatUserRow(row);
   }
 
   async function createSession(userId, ttlMs = DEFAULT_SESSION_TTL_MS) {
@@ -1151,6 +1190,32 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       userId: row.user_id,
       expiresAt: row.expires_at,
       createdAt: row.created_at,
+    };
+  }
+
+  async function getSessionAndUser(rawToken) {
+    if (!rawToken || typeof rawToken !== 'string') return null;
+    const tokenHash = hashSessionToken(rawToken);
+    const row = await queryOne(`
+      SELECT s.id AS session_id, s.user_id AS session_user_id, s.expires_at AS session_expires_at, s.created_at AS session_created_at,
+             u.*
+      FROM sessions s
+      JOIN users u ON u.id = s.user_id
+      WHERE s.token_hash = $1
+    `, [tokenHash]);
+    if (!row) return null;
+    if (Date.parse(row.session_expires_at) <= Date.now()) {
+      await query(`DELETE FROM sessions WHERE id = $1`, [row.session_id]);
+      return null;
+    }
+    return {
+      session: {
+        id: row.session_id,
+        userId: row.session_user_id,
+        expiresAt: row.session_expires_at,
+        createdAt: row.session_created_at,
+      },
+      user: formatUserRow(row),
     };
   }
 
@@ -1285,7 +1350,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       err.statusCode = 403;
       throw err;
     }
-    if (!row.password_hash || !verifyPassword(currentPassword, row.password_hash)) {
+    if (!row.password_hash || !(await verifyPassword(currentPassword, row.password_hash))) {
       const err = new Error('Current password is incorrect');
       err.statusCode = 400;
       throw err;
@@ -1293,7 +1358,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     if (typeof newPassword !== 'string' || newPassword.length < 8) {
       throw new RangeError('New password must be at least 8 characters long');
     }
-    const nextHash = hashPassword(newPassword);
+    const nextHash = await hashPassword(newPassword);
     await runInTransaction(async () => {
       await query(`UPDATE users SET password_hash = $1 WHERE id = $2`, [nextHash, userId]);
       if (currentSessionToken && typeof currentSessionToken === 'string') {
@@ -1469,7 +1534,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       throw err;
     }
 
-    const nextHash = hashPassword(newPassword);
+    const nextHash = await hashPassword(newPassword);
     await runInTransaction(async () => {
       const updated = await queryOne(
         `UPDATE password_reset_tokens
@@ -1594,8 +1659,8 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     });
   }
 
-  async function listAccounts(userId, scope = 'personal') {
-    const resolved = await resolveScope(userId, scope);
+  async function listAccounts(userId, scope = 'personal', preResolved = null) {
+    const resolved = preResolved || await resolveScope(userId, scope);
     const sf = scopeFilter(resolved);
     const rows = await queryAll(`
       SELECT * FROM accounts WHERE ${sf.sql} AND is_archived = FALSE ORDER BY created_at ASC
@@ -2046,8 +2111,8 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     };
   }
 
-  async function verifyAllAccountsIntegrity(userId, scope = 'personal', preloadedAccounts = null) {
-    const resolved = await resolveScope(userId, scope);
+  async function verifyAllAccountsIntegrity(userId, scope = 'personal', preloadedAccounts = null, preResolved = null) {
+    const resolved = preResolved || await resolveScope(userId, scope);
     const sf = scopeFilter(resolved);
     const [accounts, sumRows] = await Promise.all([
       preloadedAccounts ? Promise.resolve(preloadedAccounts) : listAccounts(userId, scope),
@@ -2221,9 +2286,9 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     return getRecurringRule(userId, ruleId, scope);
   }
 
-  async function getCycleDashboard(userId, referenceDateStr = new Date().toISOString().slice(0, 10), scope = 'personal') {
+  async function getCycleDashboard(userId, referenceDateStr = new Date().toISOString().slice(0, 10), scope = 'personal', { user: preUser = null } = {}) {
     const [user, resolved] = await Promise.all([
-      getUser(userId),
+      preUser ? Promise.resolve(preUser) : getUser(userId),
       resolveScope(userId, scope),
     ]);
     if (!user) throw new Error('User not found');
@@ -2257,7 +2322,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       txRows,
     ] = await Promise.all([
       resolved.household ? Promise.resolve(resolved.household) : getUserHousehold(userId),
-      listAccounts(userId, scope),
+      listAccounts(userId, scope, resolved),
       queryAll(`
         SELECT type, category_id, COALESCE(SUM(amount_minor), 0) AS sum_minor
         FROM transactions
@@ -2616,6 +2681,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     authenticateUser,
     createSession,
     getSessionByToken,
+    getSessionAndUser,
     renewSessionIfNeeded,
     deleteSessionByToken,
     getUser,
