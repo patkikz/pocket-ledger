@@ -345,6 +345,7 @@
     <!-- Personal / Household Switcher (shown only when user belongs to a household) -->
     <div id="scopeBar" class="scope-bar hidden" role="group" aria-label="Workspace scope">
       <div class="scope-pill-group">
+        <span class="scope-pill-thumb" id="scopePillThumb" aria-hidden="true"></span>
         <button type="button" class="scope-pill active" data-scope="personal" id="scopePersonalBtn">Personal</button>
         <button type="button" class="scope-pill" data-scope="household" id="scopeHouseholdBtn">Household</button>
       </div>
@@ -908,6 +909,7 @@
       </div>
 
       <div class="mode-tabs" role="tablist">
+        <span class="mode-tab-thumb" id="modeTabThumb" aria-hidden="true"></span>
         <button type="button" class="tab-btn active" data-tx-type="EXPENSE">Expense</button>
         <button type="button" class="tab-btn" data-tx-type="REFUND">Refund</button>
         <button type="button" class="tab-btn" data-tx-type="INCOME">Income</button>
@@ -915,6 +917,7 @@
       </div>
 
       <div class="transfer-sub-tabs hidden" id="transferSubRow" role="tablist" aria-label="Transfer mode">
+        <span class="sub-tab-thumb" id="transferSubThumb" aria-hidden="true"></span>
         <button type="button" class="sub-tab-btn active" data-transfer-sub="TRANSFER" id="transferInternalBtn">Between Accounts</button>
         <button type="button" class="sub-tab-btn" data-transfer-sub="CONTRIBUTE" id="transferHouseholdBtn">To Household</button>
       </div>

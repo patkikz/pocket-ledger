@@ -1,7 +1,7 @@
 import { state, openModal, switchView, parseRoute, setViewChangeHandler, applyTheme } from './js/state.js';
 import { initModalComponents } from './js/modal.js';
 import { initAuthHandlers, setAuthMode, setResetToken, showAuthError, showAuthView, showAppShell } from './js/auth.js';
-import { fetchDashboard, shiftReferenceMonth, resetToCurrentCycle, loadCycleWithSkeleton } from './js/dashboard.js';
+import { fetchDashboard, shiftReferenceMonth, resetToCurrentCycle, loadCycleWithSkeleton, syncScopeThumb } from './js/dashboard.js';
 import { initQuickEntryHandlers } from './js/quick-entry.js';
 import { initAccountHandlers } from './js/accounts.js';
 import { initBudgetAndRecurringHandlers, openAddCategoryModal } from './js/budgets.js';
@@ -76,11 +76,20 @@ document.querySelectorAll('.scope-pill').forEach((btn) => {
     document.querySelectorAll('.scope-pill').forEach((b) => {
       b.classList.toggle('active', b.dataset.scope === nextScope);
     });
+    syncScopeThumb();
     loadCycleWithSkeleton();
   });
 });
-document.getElementById('openQuickEntryBtn').addEventListener('click', () => openModal('quickEntryOverlay'));
-document.getElementById('heroLogBtn').addEventListener('click', () => openModal('quickEntryOverlay'));
+
+window.addEventListener('resize', syncScopeThumb, { passive: true });
+document.getElementById('openQuickEntryBtn').addEventListener('click', () => {
+  openModal('quickEntryOverlay');
+  requestAnimationFrame(syncScopeThumb);
+});
+document.getElementById('heroLogBtn').addEventListener('click', () => {
+  openModal('quickEntryOverlay');
+  requestAnimationFrame(syncScopeThumb);
+});
 
 const scrollTopBtn = document.getElementById('scrollTopBtn');
 if (scrollTopBtn) {

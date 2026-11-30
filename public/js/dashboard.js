@@ -121,6 +121,20 @@ function formatCycleRange(startIso, endIso) {
   return `${sMonth} ${sd}, ${sy} – ${eMonth} ${ed}, ${ey}`;
 }
 
+function syncThumb(thumbId, activeSelector) {
+  const thumb = document.getElementById(thumbId);
+  const activeBtn = document.querySelector(activeSelector);
+  if (!thumb || !activeBtn || activeBtn.offsetWidth === 0) return;
+  thumb.style.width = `${activeBtn.offsetWidth}px`;
+  thumb.style.transform = `translateX(${activeBtn.offsetLeft}px)`;
+}
+
+export function syncScopeThumb() {
+  syncThumb('scopePillThumb', '.scope-pill.active');
+  syncThumb('modeTabThumb', '#quickEntryOverlay .mode-tabs .tab-btn.active');
+  syncThumb('transferSubThumb', '#transferSubRow .sub-tab-btn.active');
+}
+
 export function renderScopeSwitcher(user) {
   const scopeBar = document.getElementById('scopeBar');
   if (!scopeBar) return;
@@ -136,6 +150,7 @@ export function renderScopeSwitcher(user) {
   document.querySelectorAll('.scope-pill').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.scope === state.activeScope);
   });
+  requestAnimationFrame(syncScopeThumb);
 }
 
 export function renderAll() {
@@ -371,6 +386,7 @@ export function renderAll() {
       btn.classList.toggle('active', btn.dataset.transferSub === state.txType);
     });
   }
+  requestAnimationFrame(syncScopeThumb);
   const sourceLabel = document.getElementById('sourceAccountLabel');
   const destLabel = document.getElementById('destinationAccountLabel');
 
