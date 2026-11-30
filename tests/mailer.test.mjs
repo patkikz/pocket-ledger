@@ -140,3 +140,37 @@ test('mailer sends 6-digit email verification code via Resend and falls back to 
   assert.equal(localRes.mode, 'console');
   assert.match(logs[0], /482913/);
 });
+
+test('mailer sends verification code via Brevo HTTP API when BREVO_API_KEY and BREVO_FROM_EMAIL are set', async () => {
+  const calls = [];
+  const brevoMailer = createMailer({
+    brevoApiKey: 'xkeysib-test-key',
+    brevoFrom: 'PocketLedger <kikazaru29@gmail.com>',
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return {
+        ok: true,
+        status: 201,
+        async json() {
+          return { messageId: '<msg-1@brevo>' };
+        },
+      };
+    },
+  });
+
+  const res = await brevoMailer.sendEmailVerificationCode({
+    to: 'wife@gmail.com',
+    code: '654321',
+    expiresMinutes: 15,
+  });
+
+  assert.equal(res.delivered, true);
+  assert.equal(res.mode, 'brevo');
+  assert.equal(res.id, '<msg-1@brevo>');
+  assert.equal(calls[0].url, 'https://api.brevo.com/v3/smtp/email');
+  assert.equal(calls[0].init.headers['api-key'], 'xkeysib-test-key');
+  const body = JSON.parse(calls[0].init.body);
+  assert.deepEqual(body.sender, { name: 'PocketLedger', email: 'kikazaru29@gmail.com' });
+  assert.deepEqual(body.to, [{ email: 'wife@gmail.com' }]);
+  assert.match(body.textContent, /654321/);
+});

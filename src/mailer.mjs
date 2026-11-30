@@ -6,18 +6,58 @@ function escapeHtml(value) {
     .replace(/"/g, '&quot;');
 }
 
+function parseSender(fromStr) {
+  const trimmed = String(fromStr || '').trim();
+  const match = trimmed.match(/^(.+?)\s*<([^>]+)>$/);
+  if (match) {
+    return { name: match[1].replace(/^["']|["']$/g, '').trim() || 'PocketLedger', email: match[2].trim() };
+  }
+  return { name: 'PocketLedger', email: trimmed };
+}
+
 /**
- * Create an email sender backed by Resend's HTTP API, with a console fallback
- * when RESEND_API_KEY is not configured.
+ * Create an email sender backed by Brevo or Resend's HTTP API, with a console
+ * fallback when neither BREVO_API_KEY nor RESEND_API_KEY is configured.
  */
 export function createMailer({
   apiKey = process.env.RESEND_API_KEY || '',
   from = process.env.RESEND_FROM_EMAIL || 'PocketLedger <onboarding@resend.dev>',
+  brevoApiKey = process.env.BREVO_API_KEY || '',
+  brevoFrom = process.env.BREVO_FROM_EMAIL || process.env.RESEND_FROM_EMAIL || '',
   fetchImpl = fetch,
   logger = console,
 } = {}) {
   const trimmedKey = String(apiKey || '').trim();
   const trimmedFrom = String(from || '').trim();
+  const trimmedBrevoKey = String(brevoApiKey || '').trim();
+  const trimmedBrevoFrom = String(brevoFrom || '').trim();
+
+  async function postBrevoEmail({ to, subject, text, html }) {
+    const sender = parseSender(trimmedBrevoFrom);
+    const response = await fetchImpl('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'api-key': trimmedBrevoKey,
+        'content-type': 'application/json',
+        accept: 'application/json',
+      },
+      body: JSON.stringify({
+        sender,
+        to: [{ email: to }],
+        subject,
+        textContent: text,
+        htmlContent: html,
+      }),
+    });
+
+    if (!response.ok) {
+      const errorBody = await response.text().catch(() => '');
+      throw new Error(`Brevo API error (${response.status}): ${errorBody || 'Unknown error'}`);
+    }
+
+    const data = await response.json().catch(() => ({}));
+    return { delivered: true, mode: 'brevo', id: data.messageId || null };
+  }
 
   async function postResendEmail({ to, subject, text, html }) {
     const response = await fetchImpl('https://api.resend.com/emails', {
@@ -44,8 +84,19 @@ export function createMailer({
     return { delivered: true, mode: 'resend', id: data.id || null };
   }
 
+  function hasRemoteProvider() {
+    return Boolean((trimmedBrevoKey && trimmedBrevoFrom) || (trimmedKey && trimmedFrom));
+  }
+
+  async function sendEmail({ to, subject, text, html }) {
+    if (trimmedBrevoKey && trimmedBrevoFrom) {
+      return postBrevoEmail({ to, subject, text, html });
+    }
+    return postResendEmail({ to, subject, text, html });
+  }
+
   async function sendPasswordResetEmail({ to, resetUrl, expiresMinutes = 30 }) {
-    if (!trimmedKey || !trimmedFrom) {
+    if (!hasRemoteProvider()) {
       logger.info(`[PocketLedger] Password reset link for ${to}: ${resetUrl}`);
       return { delivered: false, mode: 'console' };
     }
@@ -73,11 +124,11 @@ export function createMailer({
       </div>
     `.trim();
 
-    return postResendEmail({ to, subject, text, html });
+    return sendEmail({ to, subject, text, html });
   }
 
   async function sendEmailVerificationCode({ to, code, expiresMinutes = 15 }) {
-    if (!trimmedKey || !trimmedFrom) {
+    if (!hasRemoteProvider()) {
       logger.info(`[PocketLedger] Email verification code for ${to}: ${code}`);
       return { delivered: false, mode: 'console' };
     }
@@ -102,7 +153,7 @@ export function createMailer({
       </div>
     `.trim();
 
-    return postResendEmail({ to, subject, text, html });
+    return sendEmail({ to, subject, text, html });
   }
 
   return { sendPasswordResetEmail, sendEmailVerificationCode };
