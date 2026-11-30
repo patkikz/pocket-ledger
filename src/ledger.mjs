@@ -6,7 +6,7 @@ import path from 'node:path';
 const VALID_ACCOUNT_TYPES = new Set(['CASH_CHECKING', 'SAVINGS', 'CREDIT_CARD']);
 const VALID_CATEGORY_KINDS = new Set(['EXPENSE', 'INCOME']);
 const VALID_TX_TYPES = new Set(['EXPENSE', 'REFUND', 'INCOME', 'TRANSFER', 'ADJUSTMENT']);
-const VALID_FREQUENCIES = new Set(['MONTHLY', 'WEEKLY', 'YEARLY']);
+const VALID_FREQUENCIES = new Set(['MONTHLY', 'SEMI_MONTHLY', 'WEEKLY', 'YEARLY']);
 export const DEMO_EMAILS = new Set(['patrick@pocketledger.app', 'alex.isolated@pocketledger.app']);
 export const VALID_AVATAR_COLORS = new Set(['#6366f1', '#10b981', '#f59e0b', '#f43f5e', '#38bdf8', '#a855f7']);
 export const VALID_THEMES = new Set(['system', 'dark', 'light']);
@@ -141,7 +141,7 @@ export function createLedgerDb(dbPath = ':memory:') {
       account_id TEXT NOT NULL REFERENCES accounts(id),
       transfer_destination_account_id TEXT REFERENCES accounts(id),
       category_id TEXT REFERENCES categories(id),
-      frequency TEXT NOT NULL CHECK (frequency IN ('MONTHLY', 'WEEKLY', 'YEARLY')),
+      frequency TEXT NOT NULL CHECK (frequency IN ('MONTHLY', 'SEMI_MONTHLY', 'WEEKLY', 'YEARLY')),
       next_due_date TEXT NOT NULL,
       is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL
@@ -289,6 +289,42 @@ export function createLedgerDb(dbPath = ':memory:') {
     if (!cols.some((col) => col.name === 'household_id')) {
       db.exec(`ALTER TABLE ${tbl} ADD COLUMN household_id TEXT`);
     }
+  }
+
+  const rrMaster = db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'recurring_rules'`).get();
+  if (rrMaster?.sql && !rrMaster.sql.includes('SEMI_MONTHLY')) {
+    db.exec(`
+      PRAGMA foreign_keys = OFF;
+      BEGIN IMMEDIATE;
+      CREATE TABLE recurring_rules_new (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id),
+        title TEXT NOT NULL,
+        type TEXT NOT NULL CHECK (type IN ('EXPENSE', 'INCOME', 'TRANSFER')),
+        default_amount_minor INTEGER NOT NULL CHECK (default_amount_minor > 0),
+        account_id TEXT NOT NULL REFERENCES accounts(id),
+        transfer_destination_account_id TEXT REFERENCES accounts(id),
+        category_id TEXT REFERENCES categories(id),
+        frequency TEXT NOT NULL CHECK (frequency IN ('MONTHLY', 'SEMI_MONTHLY', 'WEEKLY', 'YEARLY')),
+        next_due_date TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        household_id TEXT
+      );
+      INSERT INTO recurring_rules_new (
+        id, user_id, title, type, default_amount_minor, account_id,
+        transfer_destination_account_id, category_id, frequency, next_due_date,
+        is_active, created_at, household_id
+      )
+      SELECT id, user_id, title, type, default_amount_minor, account_id,
+             transfer_destination_account_id, category_id, frequency, next_due_date,
+             is_active, created_at, household_id
+      FROM recurring_rules;
+      DROP TABLE recurring_rules;
+      ALTER TABLE recurring_rules_new RENAME TO recurring_rules;
+      COMMIT;
+      PRAGMA foreign_keys = ON;
+    `);
   }
 
   let txDepth = 0;
@@ -1784,6 +1820,13 @@ export function createLedgerDb(dbPath = ':memory:') {
 
   function advanceDueDate(dateStr, frequency) {
     const [y, m, d] = dateStr.split('-').map(Number);
+    if (frequency === 'SEMI_MONTHLY') {
+      if (d <= 15) {
+        const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+        return formatYmd(y, m - 1, lastDay);
+      }
+      return formatYmd(y, m, 15);
+    }
     const dt = new Date(Date.UTC(y, m - 1, d));
     if (frequency === 'WEEKLY') {
       dt.setUTCDate(dt.getUTCDate() + 7);

@@ -224,6 +224,7 @@ button:active, .chip:active, .key-btn:active, .tab-btn:active, .nav-tab:active, 
 #view-home.is-cycle-loading #kpiTotalSpent,
 #view-home.is-cycle-loading #kpiSpentTrend,
 #view-home.is-cycle-loading #kpiTotalIncome,
+#view-home.is-cycle-loading #kpiUnpaidBills,
 #view-home.is-cycle-loading #kpiCardDebt {
   color: transparent !important;
   position: relative;
@@ -236,6 +237,7 @@ button:active, .chip:active, .key-btn:active, .tab-btn:active, .nav-tab:active, 
 #view-home.is-cycle-loading #kpiTotalSpent::after,
 #view-home.is-cycle-loading #kpiSpentTrend::after,
 #view-home.is-cycle-loading #kpiTotalIncome::after,
+#view-home.is-cycle-loading #kpiUnpaidBills::after,
 #view-home.is-cycle-loading #kpiCardDebt::after {
   content: '';
   position: absolute;
@@ -262,6 +264,7 @@ button:active, .chip:active, .key-btn:active, .tab-btn:active, .nav-tab:active, 
 
 #view-home.is-cycle-loading #kpiTotalSpent::after,
 #view-home.is-cycle-loading #kpiTotalIncome::after,
+#view-home.is-cycle-loading #kpiUnpaidBills::after,
 #view-home.is-cycle-loading #kpiCardDebt::after {
   width: 76px;
   height: 16px;

@@ -8,7 +8,7 @@ const { Pool } = pg;
 const VALID_ACCOUNT_TYPES = new Set(['CASH_CHECKING', 'SAVINGS', 'CREDIT_CARD']);
 const VALID_CATEGORY_KINDS = new Set(['EXPENSE', 'INCOME']);
 const VALID_TX_TYPES = new Set(['EXPENSE', 'REFUND', 'INCOME', 'TRANSFER', 'ADJUSTMENT']);
-const VALID_FREQUENCIES = new Set(['MONTHLY', 'WEEKLY', 'YEARLY']);
+const VALID_FREQUENCIES = new Set(['MONTHLY', 'SEMI_MONTHLY', 'WEEKLY', 'YEARLY']);
 const DEFAULT_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const STARTER_CATEGORIES = [
   { name: 'Groceries', kind: 'EXPENSE', monthlyCapMinor: 50000, icon: 'shopping-bag', color: '#10b981' },
@@ -94,6 +94,13 @@ function getBudgetCycleWindow(referenceDateStr, budgetCycleStartDay = 1, budgetC
 
 function advanceDueDate(dateStr, frequency) {
   const [y, m, d] = dateStr.split('-').map(Number);
+  if (frequency === 'SEMI_MONTHLY') {
+    if (d <= 15) {
+      const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+      return formatYmd(y, m - 1, lastDay);
+    }
+    return formatYmd(y, m, 15);
+  }
   const dt = new Date(Date.UTC(y, m - 1, d));
   if (frequency === 'WEEKLY') {
     dt.setUTCDate(dt.getUTCDate() + 7);
@@ -236,7 +243,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
         account_id TEXT NOT NULL REFERENCES accounts(id),
         transfer_destination_account_id TEXT REFERENCES accounts(id),
         category_id TEXT REFERENCES categories(id),
-        frequency TEXT NOT NULL CHECK (frequency IN ('MONTHLY', 'WEEKLY', 'YEARLY')),
+        frequency TEXT NOT NULL CHECK (frequency IN ('MONTHLY', 'SEMI_MONTHLY', 'WEEKLY', 'YEARLY')),
         next_due_date TEXT NOT NULL,
         is_active BOOLEAN NOT NULL DEFAULT TRUE,
         created_at TEXT NOT NULL
@@ -333,6 +340,8 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       `ALTER TABLE recurring_rules ADD COLUMN IF NOT EXISTS household_id TEXT`,
       `ALTER TABLE transactions ADD COLUMN IF NOT EXISTS household_id TEXT`,
       `ALTER TABLE ledger_entries ADD COLUMN IF NOT EXISTS household_id TEXT`,
+      `ALTER TABLE recurring_rules DROP CONSTRAINT IF EXISTS recurring_rules_frequency_check`,
+      `ALTER TABLE recurring_rules ADD CONSTRAINT recurring_rules_frequency_check CHECK (frequency IN ('MONTHLY', 'SEMI_MONTHLY', 'WEEKLY', 'YEARLY'))`,
     ];
 
     const hasEmailVerifiedCol = await queryOne(

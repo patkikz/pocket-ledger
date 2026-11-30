@@ -257,6 +257,8 @@ export function initBudgetAndRecurringHandlers() {
     document.getElementById('recurringForm').reset();
     populateRecurringSelects();
     document.getElementById('newBillDate').value = state.referenceDate;
+    const freqSelect = document.getElementById('newBillFrequency');
+    if (freqSelect) freqSelect.value = state.user?.budgetCycleFrequency === 'SEMI_MONTHLY' ? 'SEMI_MONTHLY' : 'MONTHLY';
     document.getElementById('saveRuleBtn').textContent = 'Save Bill Reminder';
     document.getElementById('deleteRuleBtn').classList.add('hidden');
     openModal('recurringModalOverlay');
@@ -269,6 +271,7 @@ export function initBudgetAndRecurringHandlers() {
     const defaultAmountMinor = Math.round(Number(document.getElementById('newBillAmount').value) * 100);
     const accountId = document.getElementById('newBillAccount').value;
     const categoryId = document.getElementById('newBillCategory').value;
+    const frequency = document.getElementById('newBillFrequency')?.value || 'MONTHLY';
     const nextDueDate = document.getElementById('newBillDate').value;
 
     try {
@@ -278,7 +281,7 @@ export function initBudgetAndRecurringHandlers() {
         body: JSON.stringify(
           editRuleId
             ? { title, defaultAmountMinor, accountId, categoryId, nextDueDate }
-            : { title, type: 'EXPENSE', defaultAmountMinor, accountId, categoryId, frequency: 'MONTHLY', nextDueDate }
+            : { title, type: 'EXPENSE', defaultAmountMinor, accountId, categoryId, frequency, nextDueDate }
         ),
       });
       if (!res.ok) {
@@ -367,6 +370,8 @@ export function initBudgetAndRecurringHandlers() {
       document.getElementById('newBillAmount').value = (rule.defaultAmountMinor / 100).toFixed(2);
       document.getElementById('newBillAccount').value = rule.accountId;
       if (rule.categoryId) document.getElementById('newBillCategory').value = rule.categoryId;
+      const freqSelect = document.getElementById('newBillFrequency');
+      if (freqSelect) freqSelect.value = rule.frequency || 'MONTHLY';
       document.getElementById('newBillDate').value = rule.nextDueDate;
       document.getElementById('saveRuleBtn').textContent = 'Save Changes';
       document.getElementById('deleteRuleBtn').classList.remove('hidden');
@@ -376,21 +381,14 @@ export function initBudgetAndRecurringHandlers() {
 
     const postBtn = e.target.closest('[data-post-rule]');
     if (postBtn) {
-      try {
-        const res = await apiFetch(`/api/recurring/${postBtn.dataset.postRule}/post`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({}),
-        });
-        if (!res.ok) {
-          showToast(await readErrorMessage(res, 'Could not post bill.'), true);
-          return;
-        }
-        showToast('Bill marked as paid and added to your activity.');
-        await fetchDashboard();
-      } catch (err) {
-        handleActionError(err, 'Could not post bill.');
-      }
+      const rule = state.dashboard?.dueRecurringRules.find((r) => r.id === postBtn.dataset.postRule);
+      if (!rule) return;
+      document.getElementById('payBillRuleId').value = rule.id;
+      document.getElementById('payBillModalTitle').textContent = `Pay ${rule.title}`;
+      document.getElementById('payBillAmount').value = (rule.defaultAmountMinor / 100).toFixed(2);
+      document.getElementById('payBillDate').value = rule.nextDueDate || state.referenceDate;
+      document.getElementById('payBillNote').value = `${rule.title}`;
+      openModal('payBillOverlay');
       return;
     }
 
@@ -410,5 +408,36 @@ export function initBudgetAndRecurringHandlers() {
         handleActionError(err, 'Could not skip bill.');
       }
     }
+  });
+
+  document.getElementById('payBillForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const ruleId = document.getElementById('payBillRuleId').value;
+    const amountMinor = Math.round(Number(document.getElementById('payBillAmount').value) * 100);
+    const occurredOn = document.getElementById('payBillDate').value;
+    const note = document.getElementById('payBillNote').value.trim();
+    if (!ruleId || !Number.isInteger(amountMinor) || amountMinor <= 0) {
+      showToast('Please enter a valid positive amount.', true);
+      return;
+    }
+    const submitBtn = document.getElementById('confirmPayBillBtn');
+    await withButtonLoading(submitBtn, 'Paying...', async () => {
+      try {
+        const res = await apiFetch(`/api/recurring/${ruleId}/post`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ amountMinor, occurredOn, note }),
+        });
+        if (!res.ok) {
+          showToast(await readErrorMessage(res, 'Could not post bill.'), true);
+          return;
+        }
+        closeModal('payBillOverlay');
+        showToast('Bill marked as paid and added to your activity.');
+        await fetchDashboard();
+      } catch (err) {
+        handleActionError(err, 'Could not post bill.');
+      }
+    });
   });
 }

@@ -172,3 +172,33 @@ test('Semi-monthly budget cycles split months into 1st-15th and 16th-End with ac
   assert.equal(secondHalf.previousTotalSpentMinor, 25000);
   assert.equal(secondHalf.spentDeltaMinor, 15000);
 });
+
+test('Semi-monthly recurring bills advance 15th -> End of month -> 15th and support variable-amount posting', () => {
+  const ledger = createLedgerDb(':memory:');
+  const user = ledger.createUser({ email: 'semibill@example.com', homeCurrencyCode: 'PHP' });
+  const wallet = ledger.createAccount(user.id, { name: 'Pool', type: 'CASH_CHECKING', initialBalanceMinor: 5000000, occurredOn: '2026-01-01' });
+  const billsCat = ledger.createCategory(user.id, { name: 'Utilities', kind: 'EXPENSE', monthlyCapMinor: 2000000 });
+
+  const spay = ledger.createRecurringRule(user.id, {
+    title: 'Spay',
+    type: 'EXPENSE',
+    defaultAmountMinor: 675946,
+    accountId: wallet.id,
+    categoryId: billsCat.id,
+    frequency: 'SEMI_MONTHLY',
+    nextDueDate: '2026-01-15',
+  });
+
+  // Post Jan 15th with variable amount
+  const post1 = ledger.postRecurringRule(user.id, spay.id, { amountMinor: 675946, occurredOn: '2026-01-15' });
+  assert.equal(post1.rule.nextDueDate, '2026-01-31');
+
+  // Post Jan 31st with adjusted amount 10,033.77 (1003377 minor)
+  const post2 = ledger.postRecurringRule(user.id, spay.id, { amountMinor: 1003377, occurredOn: '2026-01-31' });
+  assert.equal(post2.transaction.amountMinor, 1003377);
+  assert.equal(post2.rule.nextDueDate, '2026-02-15');
+
+  // Post Feb 15th -> advances to Feb 28th (2026 non-leap year)
+  const post3 = ledger.postRecurringRule(user.id, spay.id);
+  assert.equal(post3.rule.nextDueDate, '2026-02-28');
+});

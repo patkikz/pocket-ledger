@@ -182,6 +182,8 @@ export function renderAll() {
     spentTrendEl.className = 'stat-trend';
   }
   document.getElementById('kpiTotalIncome').textContent = formatMoney(d.totalIncomeMinor);
+  const unpaidEl = document.getElementById('kpiUnpaidBills');
+  if (unpaidEl) unpaidEl.textContent = formatMoney(d.unpaidRecurringMinor);
   document.getElementById('kpiCardDebt').textContent = formatMoney(d.creditCardDebtMinor);
 
   const dueRules = d.dueRecurringRules.filter((r) => r.isDueInCycle);
