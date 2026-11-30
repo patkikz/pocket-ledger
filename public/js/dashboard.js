@@ -1,4 +1,4 @@
-import { state, formatMoney, showToast, apiFetch, handleActionError } from './state.js';
+import { state, formatMoney, showToast, apiFetch, handleActionError, getTodayIsoDate } from './state.js';
 import { renderProfile } from './profile.js';
 import { maybeShowOnboarding } from './onboarding.js';
 
@@ -99,11 +99,32 @@ export function renderTxItems(transactions, containerEl, { showUndo = false, gro
     .join('');
 }
 
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function formatCycleRange(startIso, endIso) {
+  if (!startIso || !endIso) return '';
+  const [sy, sm, sd] = startIso.split('-').map(Number);
+  const [ey, em, ed] = endIso.split('-').map(Number);
+  const sMonth = MONTHS_SHORT[sm - 1] || '';
+  const eMonth = MONTHS_SHORT[em - 1] || '';
+  if (sy === ey && sm === em) {
+    return `${sMonth} ${sd} – ${ed}, ${ey}`;
+  }
+  if (sy === ey) {
+    return `${sMonth} ${sd} – ${eMonth} ${ed}, ${ey}`;
+  }
+  return `${sMonth} ${sd}, ${sy} – ${eMonth} ${ed}, ${ey}`;
+}
+
 export function renderAll() {
   const d = state.dashboard;
   if (!d) return;
 
-  document.getElementById('cycleWindowLabel').textContent = `${d.cycleStart} to ${d.cycleEnd}`;
+  document.getElementById('cycleWindowLabel').textContent = formatCycleRange(d.cycleStart, d.cycleEnd);
+  const today = getTodayIsoDate();
+  const isCurrentCycle = today >= d.cycleStart && today <= d.cycleEnd;
+  document.getElementById('cycleCurrentDot')?.classList.toggle('hidden', !isCurrentCycle);
+  document.getElementById('cycleTodayTag')?.classList.toggle('hidden', isCurrentCycle);
   renderProfile(d.user, d.accounts);
   document.getElementById('csvExportLink').href = '/api/export.csv';
 
@@ -391,10 +412,92 @@ export async function fetchDashboard() {
   }
 }
 
+function setOverviewCycleLoading(loading) {
+  const viewHome = document.getElementById('view-home');
+  if (viewHome) {
+    viewHome.classList.toggle('is-cycle-loading', loading);
+  }
+  ['prevCycleBtn', 'nextCycleBtn', 'resetCycleBtn'].forEach((id) => {
+    const btn = document.getElementById(id);
+    if (btn) btn.disabled = loading;
+  });
+
+  if (!loading) return;
+
+  document.getElementById('archivedCategoriesWrap')?.classList.add('hidden');
+
+  const recurringList = document.getElementById('recurringList');
+  if (recurringList) {
+    recurringList.innerHTML = Array.from({ length: 2 })
+      .map(
+        () => `<div class="skeleton-bill-card" aria-hidden="true">
+          <div style="display:flex;flex-direction:column;gap:0.4rem;width:55%;">
+            <div class="skeleton-bar" style="width:65%;"></div>
+            <div class="skeleton-bar" style="width:40%;height:10px;"></div>
+          </div>
+          <div class="skeleton-bar" style="width:68px;height:28px;border-radius:8px;"></div>
+        </div>`
+      )
+      .join('');
+  }
+
+  const capsGrid = document.getElementById('categoryCapsGrid');
+  if (capsGrid) {
+    capsGrid.innerHTML = Array.from({ length: 4 })
+      .map(
+        () => `<div class="skeleton-budget-card" aria-hidden="true">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
+            <div class="skeleton-bar" style="width:52%;"></div>
+            <div class="skeleton-bar" style="width:24%;"></div>
+          </div>
+          <div class="skeleton-bar" style="width:100%;height:8px;border-radius:999px;"></div>
+          <div class="skeleton-bar" style="width:45%;height:10px;"></div>
+        </div>`
+      )
+      .join('');
+  }
+
+  const recentTxList = document.getElementById('recentTxList');
+  if (recentTxList) {
+    recentTxList.innerHTML = Array.from({ length: 4 })
+      .map(
+        () => `<div class="skeleton-row" aria-hidden="true">
+          <div style="display:flex;flex-direction:column;gap:0.45rem;width:55%;">
+            <div class="skeleton-bar" style="width:70%;"></div>
+            <div class="skeleton-bar" style="width:45%;height:10px;"></div>
+          </div>
+          <div class="skeleton-bar" style="width:68px;"></div>
+        </div>`
+      )
+      .join('');
+  }
+}
+
+async function loadCycleWithSkeleton() {
+  setOverviewCycleLoading(true);
+  try {
+    await fetchDashboard();
+  } catch (err) {
+    handleActionError(err, 'Could not load dashboard.');
+    renderAll();
+  } finally {
+    setOverviewCycleLoading(false);
+  }
+}
+
 export function shiftReferenceMonth(deltaMonths) {
   const [y, m, d] = state.referenceDate.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1 + deltaMonths, Math.min(d, 28)));
   state.referenceDate = dt.toISOString().slice(0, 10);
   document.getElementById('txDateInput').value = state.referenceDate;
-  fetchDashboard().catch((err) => handleActionError(err, 'Could not load dashboard.'));
+  loadCycleWithSkeleton();
+}
+
+export function resetToCurrentCycle() {
+  const today = getTodayIsoDate();
+  const d = state.dashboard;
+  if (d && today >= d.cycleStart && today <= d.cycleEnd) return;
+  state.referenceDate = today;
+  document.getElementById('txDateInput').value = state.referenceDate;
+  loadCycleWithSkeleton();
 }

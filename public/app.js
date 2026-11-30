@@ -1,7 +1,7 @@
 import { state, openModal, switchView, parseRoute, setViewChangeHandler, applyTheme } from './js/state.js';
 import { initModalComponents } from './js/modal.js';
 import { initAuthHandlers, setAuthMode, setResetToken, showAuthError, showAuthView, showAppShell } from './js/auth.js';
-import { fetchDashboard, shiftReferenceMonth } from './js/dashboard.js';
+import { fetchDashboard, shiftReferenceMonth, resetToCurrentCycle } from './js/dashboard.js';
 import { initQuickEntryHandlers } from './js/quick-entry.js';
 import { initAccountHandlers } from './js/accounts.js';
 import { initBudgetAndRecurringHandlers, openAddCategoryModal } from './js/budgets.js';
@@ -53,6 +53,7 @@ document.getElementById('brandHomeTitle')?.addEventListener('click', navigateHom
 document.getElementById('seeAllActivityBtn').addEventListener('click', () => switchView('history'));
 document.getElementById('prevCycleBtn').addEventListener('click', () => shiftReferenceMonth(-1));
 document.getElementById('nextCycleBtn').addEventListener('click', () => shiftReferenceMonth(1));
+document.getElementById('resetCycleBtn')?.addEventListener('click', resetToCurrentCycle);
 document.getElementById('openQuickEntryBtn').addEventListener('click', () => openModal('quickEntryOverlay'));
 document.getElementById('heroLogBtn').addEventListener('click', () => openModal('quickEntryOverlay'));
 

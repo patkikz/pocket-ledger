@@ -284,19 +284,6 @@
         </button>
         <div>
           <h1 class="brand-title brand-home-title" id="brandHomeTitle">PocketLedger</h1>
-          <div class="cycle-nav">
-            <button type="button" class="cycle-arrow" id="prevCycleBtn" aria-label="Previous cycle">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polyline points="15 18 9 12 15 6"/>
-              </svg>
-            </button>
-            <p class="cycle-label" id="cycleWindowLabel">Loading...</p>
-            <button type="button" class="cycle-arrow" id="nextCycleBtn" aria-label="Next cycle">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polyline points="9 18 15 12 9 6"/>
-              </svg>
-            </button>
-          </div>
         </div>
       </div>
 
@@ -402,6 +389,25 @@
   <main class="container hidden">
     <!-- VIEW 1: OVERVIEW -->
     <section id="view-home" class="view-section active">
+      <!-- Cycle Date Strip -->
+      <div class="cycle-nav" id="cycleNav">
+        <button type="button" class="cycle-arrow" id="prevCycleBtn" aria-label="Previous cycle">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="15 18 9 12 15 6"/>
+          </svg>
+        </button>
+        <button type="button" class="cycle-center" id="resetCycleBtn" aria-label="Jump to current cycle" title="Jump to current cycle">
+          <span class="cycle-label" id="cycleWindowLabel">Loading...</span>
+          <span class="cycle-current-dot hidden" id="cycleCurrentDot" aria-hidden="true"></span>
+          <span class="cycle-today-tag hidden" id="cycleTodayTag">Today</span>
+        </button>
+        <button type="button" class="cycle-arrow" id="nextCycleBtn" aria-label="Next cycle">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="9 18 15 12 9 6"/>
+          </svg>
+        </button>
+      </div>
+
       <!-- Friendly Empty-State Onboarding Banner (only shown if user has 0 accounts) -->
       <div id="emptyAccountCallout" class="empty-callout hidden">
         <div>

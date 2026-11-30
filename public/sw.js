@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pocketledger-shell-v19';
+const CACHE_NAME = 'pocketledger-shell-v21';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
