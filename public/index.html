@@ -342,6 +342,14 @@
       </div>
     </div>
 
+    <!-- Personal / Household Switcher (shown only when user belongs to a household) -->
+    <div id="scopeBar" class="scope-bar hidden" role="group" aria-label="Workspace scope">
+      <div class="scope-pill-group">
+        <button type="button" class="scope-pill active" data-scope="personal" id="scopePersonalBtn">Personal</button>
+        <button type="button" class="scope-pill" data-scope="household" id="scopeHouseholdBtn">Household</button>
+      </div>
+    </div>
+
     <!-- Clean 3-Tab Navigation -->
     <nav class="main-nav" aria-label="Primary navigation">
       <button type="button" class="nav-tab active" data-view="home">
@@ -616,6 +624,86 @@
               </form>
             </div>
 
+            <div class="account-group" id="householdGroup">
+              <h3 class="account-group-title">Household</h3>
+              <div class="account-panel" id="householdEmptyState">
+                <div class="account-panel-row account-panel-row-stack">
+                  <div class="account-row-meta">
+                    <span class="account-row-label">Create a shared household</span>
+                    <span class="account-row-hint">Pool salaries &amp; bills with your partner while keeping Personal private</span>
+                  </div>
+                  <div class="household-inline-form">
+                    <input type="text" id="householdNameInput" class="input-field" maxlength="60" placeholder="Our Household" />
+                    <button type="button" class="btn-primary btn-sm" id="createHouseholdBtn">Create</button>
+                  </div>
+                </div>
+                <div class="account-panel-row account-panel-row-stack">
+                  <div class="account-row-meta">
+                    <span class="account-row-label">Join with invite code</span>
+                    <span class="account-row-hint">Enter the 6-character code from your partner</span>
+                  </div>
+                  <div class="household-inline-form">
+                    <input type="text" id="joinHouseholdCodeInput" class="input-field household-code-input" maxlength="6" placeholder="ABC123" autocapitalize="characters" />
+                    <button type="button" class="btn-secondary btn-sm" id="joinHouseholdBtn">Join</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="account-panel hidden" id="householdActiveState">
+                <div class="account-panel-row">
+                  <div class="account-row-meta">
+                    <span class="account-row-label" id="householdActiveName">Our Household</span>
+                    <span class="account-row-hint" id="householdMemberCount">1 member</span>
+                  </div>
+                  <button type="button" class="btn-secondary btn-sm" id="inviteHouseholdBtn">Invite partner</button>
+                </div>
+                <div class="account-panel-row hidden" id="householdInviteCodeRow">
+                  <div class="account-row-meta">
+                    <span class="account-row-label">Invite code (valid 24h)</span>
+                    <span class="account-row-hint">Share this code with your partner to join</span>
+                  </div>
+                  <div class="household-code-badge-wrap">
+                    <code class="household-code-badge" id="householdInviteCodeText">------</code>
+                    <button type="button" class="btn-secondary btn-sm" id="copyHouseholdCodeBtn">Copy</button>
+                  </div>
+                </div>
+                <div class="account-panel-row account-panel-row-stack">
+                  <span class="account-row-label">Members</span>
+                  <div id="householdMembersList" class="household-members-list"></div>
+                </div>
+                <div class="account-panel-row">
+                  <div class="account-row-meta">
+                    <label for="hhCycleFrequencySelect" class="account-row-label">Household cycle</label>
+                    <span class="account-row-hint">Monthly or 15th &amp; 30th paydays</span>
+                  </div>
+                  <select id="hhCycleFrequencySelect" class="input-field account-row-input">
+                    <option value="MONTHLY">Monthly</option>
+                    <option value="SEMI_MONTHLY">Semi-Monthly (1st–15th &amp; 16th–End)</option>
+                  </select>
+                </div>
+                <div class="account-panel-row" id="hhCycleStartDayRow">
+                  <div class="account-row-meta">
+                    <label for="hhCycleStartDaySelect" class="account-row-label">Household reset day</label>
+                    <span class="account-row-hint">Monthly cycle boundary</span>
+                  </div>
+                  <select id="hhCycleStartDaySelect" class="input-field account-row-input">
+                    <option value="1">1st of month</option>
+                    <option value="5">5th of month</option>
+                    <option value="10">10th of month</option>
+                    <option value="15">15th of month</option>
+                    <option value="25">25th of month</option>
+                  </select>
+                </div>
+                <div class="account-panel-row">
+                  <div class="account-row-meta">
+                    <span class="account-row-label">Leave household</span>
+                    <span class="account-row-hint">Your Personal accounts &amp; history stay untouched</span>
+                  </div>
+                  <button type="button" class="btn-danger btn-sm" id="leaveHouseholdBtn">Leave</button>
+                </div>
+              </div>
+            </div>
+
             <div class="account-group">
               <h3 class="account-group-title">Budget &amp; Quick Entry</h3>
               <div class="account-panel">
@@ -633,6 +721,17 @@
                 </div>
 
                 <div class="account-panel-row">
+                  <div class="account-row-meta">
+                    <label for="cycleFrequencySelect" class="account-row-label">Cycle frequency</label>
+                    <span class="account-row-hint">Monthly or 15th &amp; 30th paydays</span>
+                  </div>
+                  <select id="cycleFrequencySelect" class="input-field account-row-input">
+                    <option value="MONTHLY">Monthly</option>
+                    <option value="SEMI_MONTHLY">Semi-Monthly (1st–15th &amp; 16th–End)</option>
+                  </select>
+                </div>
+
+                <div class="account-panel-row" id="cycleStartDayRow">
                   <div class="account-row-meta">
                     <label for="cycleStartDaySelect" class="account-row-label">Budget reset day</label>
                     <span class="account-row-hint">Monthly cycle boundary</span>
@@ -792,7 +891,7 @@
 
   <!-- FOCUSED QUICK-ENTRY SHEET -->
   <div id="quickEntryOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="quickEntryTitle">
-    <div class="modal-sheet">
+    <div class="modal-sheet modal-sheet-wide">
       <div class="modal-header">
         <h2 id="quickEntryTitle" class="modal-title">Quick Entry</h2>
         <button type="button" class="icon-btn" data-close-modal="quickEntryOverlay" aria-label="Close">
@@ -810,62 +909,73 @@
         <button type="button" class="tab-btn" data-tx-type="TRANSFER">Transfer</button>
       </div>
 
-      <div class="amount-display-box">
-        <div class="amount-readout" id="keypadAmountReadout">$0.00</div>
-        <div class="amount-hint" id="typeHintText">Counts toward your monthly budget · Type numbers or tap below</div>
+      <div class="transfer-sub-tabs hidden" id="transferSubRow" role="tablist" aria-label="Transfer mode">
+        <button type="button" class="sub-tab-btn active" data-transfer-sub="TRANSFER" id="transferInternalBtn">Between Accounts</button>
+        <button type="button" class="sub-tab-btn" data-transfer-sub="CONTRIBUTE" id="transferHouseholdBtn">To Household</button>
       </div>
 
-      <div class="selector-section">
-        <div class="selector-label" id="sourceAccountLabel">Account</div>
-        <div class="chip-strip" id="sourceAccountStrip"></div>
-      </div>
+      <div class="qe-grid">
+        <div class="qe-col-left">
+          <div class="selector-section">
+            <div class="selector-label" id="sourceAccountLabel">Account</div>
+            <div class="chip-strip" id="sourceAccountStrip"></div>
+          </div>
 
-      <div class="selector-section" id="categorySection">
-        <div class="selector-label">Category</div>
-        <div class="chip-strip" id="categoryStrip"></div>
-      </div>
+          <div class="selector-section" id="categorySection">
+            <div class="selector-label">Category</div>
+            <div class="chip-strip" id="categoryStrip"></div>
+          </div>
 
-      <div class="selector-section" id="destinationAccountSection" style="display:none;">
-        <div class="selector-label">To Account</div>
-        <div class="chip-strip" id="destinationAccountStrip"></div>
-      </div>
+          <div class="selector-section" id="destinationAccountSection" style="display:none;">
+            <div class="selector-label" id="destinationAccountLabel">To Account</div>
+            <div class="chip-strip" id="destinationAccountStrip"></div>
+          </div>
 
-      <div class="note-row">
-        <input
-          type="text"
-          id="txNoteInput"
-          class="input-field"
-          placeholder="Add a note (optional)"
-          autocomplete="off"
-          enterkeyhint="done"
-        />
-        <input
-          type="date"
-          id="txDateInput"
-          class="input-field"
-          value="2026-11-26"
-          aria-label="Transaction date"
-        />
-      </div>
+          <div class="note-row">
+            <input
+              type="text"
+              id="txNoteInput"
+              class="input-field"
+              placeholder="Add a note (optional)"
+              autocomplete="off"
+              enterkeyhint="done"
+            />
+            <input
+              type="date"
+              id="txDateInput"
+              class="input-field"
+              value="2026-11-26"
+              aria-label="Transaction date"
+            />
+          </div>
+        </div>
 
-      <div class="numpad-grid" id="numpadGrid">
-        <button type="button" class="key-btn" data-key="1">1</button>
-        <button type="button" class="key-btn" data-key="2">2</button>
-        <button type="button" class="key-btn" data-key="3">3</button>
-        <button type="button" class="key-btn" data-key="4">4</button>
-        <button type="button" class="key-btn" data-key="5">5</button>
-        <button type="button" class="key-btn" data-key="6">6</button>
-        <button type="button" class="key-btn" data-key="7">7</button>
-        <button type="button" class="key-btn" data-key="8">8</button>
-        <button type="button" class="key-btn" data-key="9">9</button>
-        <button type="button" class="key-btn" data-key="00">00</button>
-        <button type="button" class="key-btn" data-key="0">0</button>
-        <button type="button" class="key-btn" data-key="BACKSPACE" aria-label="Backspace">⌫</button>
-      </div>
+        <div class="qe-col-right">
+          <div class="amount-display-box">
+            <div class="amount-readout" id="keypadAmountReadout">$0.00</div>
+            <div class="amount-hint" id="typeHintText">Counts toward your monthly budget · Type numbers or tap below</div>
+          </div>
 
-      <button type="button" class="submit-btn" id="submitTxBtn">
-        <span>Save Expense</span>
-      </button>
+          <div class="numpad-grid" id="numpadGrid">
+            <button type="button" class="key-btn" data-key="1">1</button>
+            <button type="button" class="key-btn" data-key="2">2</button>
+            <button type="button" class="key-btn" data-key="3">3</button>
+            <button type="button" class="key-btn" data-key="4">4</button>
+            <button type="button" class="key-btn" data-key="5">5</button>
+            <button type="button" class="key-btn" data-key="6">6</button>
+            <button type="button" class="key-btn" data-key="7">7</button>
+            <button type="button" class="key-btn" data-key="8">8</button>
+            <button type="button" class="key-btn" data-key="9">9</button>
+            <button type="button" class="key-btn" data-key="00">00</button>
+            <button type="button" class="key-btn" data-key="0">0</button>
+            <button type="button" class="key-btn" data-key="BACKSPACE" aria-label="Backspace">⌫</button>
+          </div>
+
+          <button type="button" class="submit-btn" id="submitTxBtn">
+            <span>Save Expense</span>
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -1188,7 +1298,15 @@
         <!-- STEP 3: BUDGET PREFERENCES -->
         <div id="obStep3" class="ob-step hidden">
           <h2 class="ob-title">Currency &amp; reset cycle</h2>
-          <p class="ob-sub">Set when your monthly budgets reset.</p>
+          <p class="ob-sub">Set when your budgets reset.</p>
+
+          <div class="field-group">
+            <label for="obCycleFrequencySelect" class="field-label">Cycle Frequency</label>
+            <select id="obCycleFrequencySelect" class="input-field">
+              <option value="MONTHLY">Monthly</option>
+              <option value="SEMI_MONTHLY">Semi-Monthly (1st–15th &amp; 16th–End)</option>
+            </select>
+          </div>
 
           <div class="ob-grid-2">
             <div class="field-group">
@@ -1200,7 +1318,7 @@
                 <option value="GBP">GBP (£)</option>
               </select>
             </div>
-            <div class="field-group">
+            <div class="field-group" id="obCycleDayGroup">
               <label for="obCycleDaySelect" class="field-label">Reset Day</label>
               <select id="obCycleDaySelect" class="input-field">
                 <option value="1">1st of month</option>

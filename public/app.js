@@ -1,7 +1,7 @@
 import { state, openModal, switchView, parseRoute, setViewChangeHandler, applyTheme } from './js/state.js';
 import { initModalComponents } from './js/modal.js';
 import { initAuthHandlers, setAuthMode, setResetToken, showAuthError, showAuthView, showAppShell } from './js/auth.js';
-import { fetchDashboard, shiftReferenceMonth, resetToCurrentCycle } from './js/dashboard.js';
+import { fetchDashboard, shiftReferenceMonth, resetToCurrentCycle, loadCycleWithSkeleton } from './js/dashboard.js';
 import { initQuickEntryHandlers } from './js/quick-entry.js';
 import { initAccountHandlers } from './js/accounts.js';
 import { initBudgetAndRecurringHandlers, openAddCategoryModal } from './js/budgets.js';
@@ -14,6 +14,10 @@ import { initPullToRefresh } from './js/pull-to-refresh.js';
 
 try {
   applyTheme(localStorage.getItem('pl_theme') || 'system');
+  const savedScope = localStorage.getItem('pl_scope');
+  if (savedScope === 'household' || savedScope === 'personal') {
+    state.activeScope = savedScope;
+  }
 } catch {
   applyTheme('system');
 }
@@ -54,6 +58,27 @@ document.getElementById('seeAllActivityBtn').addEventListener('click', () => swi
 document.getElementById('prevCycleBtn').addEventListener('click', () => shiftReferenceMonth(-1));
 document.getElementById('nextCycleBtn').addEventListener('click', () => shiftReferenceMonth(1));
 document.getElementById('resetCycleBtn')?.addEventListener('click', resetToCurrentCycle);
+
+document.querySelectorAll('.scope-pill').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const nextScope = btn.dataset.scope === 'household' ? 'household' : 'personal';
+    if (nextScope === state.activeScope) return;
+    state.activeScope = nextScope;
+    state.selectedAccountId = null;
+    state.selectedDestinationAccountId = null;
+    state.selectedCategoryId = null;
+    state.activity.loadedOnce = false;
+    try {
+      localStorage.setItem('pl_scope', nextScope);
+    } catch {
+      // ignore storage errors
+    }
+    document.querySelectorAll('.scope-pill').forEach((b) => {
+      b.classList.toggle('active', b.dataset.scope === nextScope);
+    });
+    loadCycleWithSkeleton();
+  });
+});
 document.getElementById('openQuickEntryBtn').addEventListener('click', () => openModal('quickEntryOverlay'));
 document.getElementById('heroLogBtn').addEventListener('click', () => openModal('quickEntryOverlay'));
 

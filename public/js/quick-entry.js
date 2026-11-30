@@ -52,22 +52,65 @@ export function initQuickEntryHandlers({ openAddCategoryModal }) {
     updateKeypadReadout();
   });
 
-  document.querySelector('#quickEntryOverlay .mode-tabs').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-tx-type]');
-    if (!btn) return;
-    document.querySelectorAll('#quickEntryOverlay .mode-tabs .tab-btn').forEach((b) => b.classList.remove('active'));
-    btn.classList.add('active');
-    state.txType = btn.dataset.txType;
+  async function setQuickEntryMode(nextType) {
+    state.txType = nextType;
+    const primaryType = nextType === 'CONTRIBUTE' ? 'TRANSFER' : nextType;
+    document.querySelectorAll('#quickEntryOverlay .mode-tabs .tab-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.txType === primaryType);
+    });
 
     const hints = {
       EXPENSE: 'Counts toward your monthly budget · Type numbers or tap below',
       REFUND: 'Reduces spending in this category',
       INCOME: 'Adds to your account and monthly income',
       TRANSFER: 'Moves money between your accounts without affecting budgets',
+      CONTRIBUTE: 'Transfers funds from your Personal account into your shared Household pool',
     };
     document.getElementById('typeHintText').textContent = hints[state.txType];
+
+    if (state.txType === 'CONTRIBUTE') {
+      try {
+        if (!state.personalAccounts) {
+          if (state.activeScope === 'personal' && state.dashboard?.accounts) {
+            state.personalAccounts = state.dashboard.accounts;
+          } else {
+            const r = await fetch(`/api/dashboard?scope=personal&date=${encodeURIComponent(state.referenceDate)}`, { cache: 'no-store' });
+            if (r.ok) state.personalAccounts = (await r.json()).accounts || [];
+          }
+        }
+        if (!state.householdAccounts) {
+          if (state.activeScope === 'household' && state.dashboard?.accounts) {
+            state.householdAccounts = state.dashboard.accounts;
+          } else {
+            const r = await fetch(`/api/dashboard?scope=household&date=${encodeURIComponent(state.referenceDate)}`, { cache: 'no-store' });
+            if (r.ok) state.householdAccounts = (await r.json()).accounts || [];
+          }
+        }
+        if (state.personalAccounts?.length) {
+          state.selectedAccountId = state.personalAccounts[0].id;
+        }
+        if (state.householdAccounts?.length) {
+          state.selectedDestinationAccountId = state.householdAccounts[0].id;
+        }
+      } catch {
+        // ignore fetch errors; renderAll will show empty hint
+      }
+    }
+
     syncCategorySelection();
     renderAll();
+  }
+
+  document.querySelector('#quickEntryOverlay .mode-tabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-tx-type]');
+    if (!btn) return;
+    setQuickEntryMode(btn.dataset.txType);
+  });
+
+  document.getElementById('transferSubRow')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-transfer-sub]');
+    if (!btn) return;
+    setQuickEntryMode(btn.dataset.transferSub);
   });
 
   document.getElementById('sourceAccountStrip').addEventListener('click', (e) => {
@@ -122,6 +165,37 @@ export function initQuickEntryHandlers({ openAddCategoryModal }) {
     const submitBtn = document.getElementById('submitTxBtn');
     await withButtonLoading(submitBtn, 'Saving…', async () => {
       try {
+        if (state.txType === 'CONTRIBUTE') {
+          if (!state.selectedDestinationAccountId) {
+            showToast('Please add a Household account first.', true);
+            return;
+          }
+          const res = await apiFetch('/api/household/contribute', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              personalAccountId: state.selectedAccountId,
+              householdAccountId: state.selectedDestinationAccountId,
+              amountMinor: state.digitsMinor,
+              occurredOn: document.getElementById('txDateInput').value || state.referenceDate,
+              note: document.getElementById('txNoteInput').value.trim(),
+            }),
+          });
+          if (!res.ok) {
+            showToast(await readErrorMessage(res, 'Could not contribute to household.'), true);
+            return;
+          }
+          const data = await res.json();
+          state.digitsMinor = 0;
+          state.personalAccounts = null;
+          state.householdAccounts = null;
+          document.getElementById('txNoteInput').value = '';
+          closeModal('quickEntryOverlay');
+          showToast(`Contributed ${formatMoney(data.householdTransaction.amountMinor)} to Household`);
+          await fetchDashboard();
+          return;
+        }
+
         const res = await apiFetch('/api/transactions', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },

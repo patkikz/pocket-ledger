@@ -1,7 +1,7 @@
 import pg from 'pg';
 import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { DEMO_EMAILS, VALID_AVATAR_COLORS, VALID_THEMES, hashPin } from './ledger.mjs';
+import { DEMO_EMAILS, VALID_AVATAR_COLORS, VALID_THEMES, VALID_CYCLE_FREQUENCIES, hashPin } from './ledger.mjs';
 
 const { Pool } = pg;
 
@@ -57,9 +57,23 @@ function formatYmd(year, monthIndex0, day) {
   return d.toISOString().slice(0, 10);
 }
 
-function getBudgetCycleWindow(referenceDateStr, budgetCycleStartDay = 1) {
+function getBudgetCycleWindow(referenceDateStr, budgetCycleStartDay = 1, budgetCycleFrequency = 'MONTHLY') {
   const [y, m, d] = referenceDateStr.split('-').map(Number);
   const monthIdx = m - 1;
+  if (budgetCycleFrequency === 'SEMI_MONTHLY') {
+    if (d <= 15) {
+      return {
+        cycleStart: formatYmd(y, monthIdx, 1),
+        cycleEnd: formatYmd(y, monthIdx, 15),
+      };
+    }
+    const lastDay = new Date(Date.UTC(y, monthIdx + 1, 0)).getUTCDate();
+    return {
+      cycleStart: formatYmd(y, monthIdx, 16),
+      cycleEnd: formatYmd(y, monthIdx, lastDay),
+    };
+  }
+
   let startYear = y;
   let startMonthIdx = monthIdx;
 
@@ -282,8 +296,43 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS theme TEXT NOT NULL DEFAULT 'system'`,
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS default_account_id TEXT`,
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_hash TEXT`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS budget_cycle_frequency TEXT NOT NULL DEFAULT 'MONTHLY'`,
       `ALTER TABLE categories ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT FALSE`,
       `ALTER TABLE categories ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 999999`,
+      `CREATE TABLE IF NOT EXISTS households (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        currency_code TEXT NOT NULL DEFAULT 'USD',
+        budget_cycle_frequency TEXT NOT NULL DEFAULT 'MONTHLY',
+        budget_cycle_start_day INTEGER NOT NULL DEFAULT 1 CHECK (budget_cycle_start_day BETWEEN 1 AND 28),
+        created_by TEXT NOT NULL REFERENCES users(id),
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS household_members (
+        household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        role TEXT NOT NULL DEFAULT 'MEMBER' CHECK (role IN ('OWNER', 'MEMBER')),
+        joined_at TEXT NOT NULL,
+        PRIMARY KEY (household_id, user_id)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_household_members_user ON household_members(user_id)`,
+      `CREATE TABLE IF NOT EXISTS household_invites (
+        id TEXT PRIMARY KEY,
+        household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+        code TEXT NOT NULL UNIQUE,
+        invited_email TEXT,
+        created_by TEXT NOT NULL REFERENCES users(id),
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        used_by TEXT,
+        created_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_household_invites_code ON household_invites(code)`,
+      `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS household_id TEXT`,
+      `ALTER TABLE categories ADD COLUMN IF NOT EXISTS household_id TEXT`,
+      `ALTER TABLE recurring_rules ADD COLUMN IF NOT EXISTS household_id TEXT`,
+      `ALTER TABLE transactions ADD COLUMN IF NOT EXISTS household_id TEXT`,
+      `ALTER TABLE ledger_entries ADD COLUMN IF NOT EXISTS household_id TEXT`,
     ];
 
     const hasEmailVerifiedCol = await queryOne(
@@ -312,28 +361,341 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     return Number(row?.ok) === 1;
   }
 
+  async function getUserHousehold(userId) {
+    const membership = await queryOne(`
+      SELECT h.*, hm.role
+      FROM household_members hm
+      JOIN households h ON h.id = hm.household_id
+      WHERE hm.user_id = $1
+      LIMIT 1
+    `, [userId]);
+    if (!membership) return null;
+
+    const memberRows = await queryAll(`
+      SELECT hm.user_id, hm.role, hm.joined_at, u.display_name, u.email, u.avatar_color
+      FROM household_members hm
+      JOIN users u ON u.id = hm.user_id
+      WHERE hm.household_id = $1
+      ORDER BY hm.joined_at ASC
+    `, [membership.id]);
+
+    return {
+      id: membership.id,
+      name: membership.name,
+      currencyCode: membership.currency_code,
+      budgetCycleFrequency: membership.budget_cycle_frequency || 'MONTHLY',
+      budgetCycleStartDay: Number(membership.budget_cycle_start_day || 1),
+      role: membership.role,
+      members: memberRows.map((m) => ({
+        userId: m.user_id,
+        role: m.role,
+        joinedAt: m.joined_at,
+        displayName: m.display_name || null,
+        email: m.email,
+        avatarColor: m.avatar_color || '#6366f1',
+      })),
+    };
+  }
+
+  async function listHouseholdMemberIds(householdId) {
+    if (!householdId) return [];
+    const rows = await queryAll(`SELECT user_id FROM household_members WHERE household_id = $1`, [householdId]);
+    return rows.map((r) => r.user_id);
+  }
+
+  async function resolveScope(userId, scope = 'personal') {
+    if (scope === 'household') {
+      const hh = await getUserHousehold(userId);
+      if (!hh) {
+        const err = new Error('You are not a member of a household');
+        err.statusCode = 403;
+        throw err;
+      }
+      return { scope: 'household', userId, householdId: hh.id, household: hh };
+    }
+    return { scope: 'personal', userId, householdId: null, household: null };
+  }
+
+  function scopeFilter(resolved, alias = '', paramIdx = 1) {
+    const prefix = alias ? `${alias}.` : '';
+    if (resolved.householdId) {
+      return { sql: `${prefix}household_id = $${paramIdx}`, params: [resolved.householdId], nextIdx: paramIdx + 1 };
+    }
+    return { sql: `${prefix}user_id = $${paramIdx} AND ${prefix}household_id IS NULL`, params: [resolved.userId], nextIdx: paramIdx + 1 };
+  }
+
+  function generateInviteCode() {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let code = '';
+    const bytes = crypto.randomBytes(6);
+    for (let i = 0; i < 6; i += 1) {
+      code += chars[bytes[i] % chars.length];
+    }
+    return code;
+  }
+
+  async function createHousehold(userId, { name = 'Our Household' } = {}) {
+    const existing = await getUserHousehold(userId);
+    if (existing) {
+      const err = new Error('You already belong to a household');
+      err.statusCode = 409;
+      throw err;
+    }
+    const user = await getUser(userId);
+    if (!user) throw new Error('User not found');
+    const cleanName = String(name || '').trim() || 'Our Household';
+    if (cleanName.length > 60) {
+      throw new RangeError('Household name must be 60 characters or fewer');
+    }
+
+    return runInTransaction(async () => {
+      const id = crypto.randomUUID();
+      const now = new Date().toISOString();
+      await query(`
+        INSERT INTO households (id, name, currency_code, budget_cycle_frequency, budget_cycle_start_day, created_by, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+      `, [id, cleanName, user.homeCurrencyCode, user.budgetCycleFrequency || 'MONTHLY', user.budgetCycleStartDay || 1, userId, now]);
+
+      await query(`
+        INSERT INTO household_members (household_id, user_id, role, joined_at)
+        VALUES ($1, $2, 'OWNER', $3)
+      `, [id, userId, now]);
+
+      const starters = [
+        { name: 'Groceries', kind: 'EXPENSE', monthlyCapMinor: 50000, icon: 'shopping-cart', color: '#10b981' },
+        { name: 'Dining Out', kind: 'EXPENSE', monthlyCapMinor: 25000, icon: 'utensils', color: '#f59e0b' },
+        { name: 'Transport', kind: 'EXPENSE', monthlyCapMinor: 15000, icon: 'car', color: '#3b82f6' },
+        { name: 'Utilities', kind: 'EXPENSE', monthlyCapMinor: 20000, icon: 'zap', color: '#8b5cf6' },
+        { name: 'Salary / Pool', kind: 'INCOME', monthlyCapMinor: null, icon: 'briefcase', color: '#22c55e' },
+      ];
+      for (let i = 0; i < starters.length; i += 1) {
+        const s = starters[i];
+        await query(`
+          INSERT INTO categories (id, user_id, household_id, name, kind, monthly_cap_minor, icon, color, usage_count, sort_order, created_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, $10)
+        `, [crypto.randomUUID(), userId, id, s.name, s.kind, s.monthlyCapMinor, s.icon, s.color, i + 1, now]);
+      }
+
+      return getUserHousehold(userId);
+    });
+  }
+
+  async function updateHouseholdSettings(userId, { name, currencyCode, budgetCycleFrequency, budgetCycleStartDay } = {}) {
+    const hh = await getUserHousehold(userId);
+    if (!hh) {
+      const err = new Error('You are not a member of a household');
+      err.statusCode = 404;
+      throw err;
+    }
+    const nextName = name !== undefined ? String(name).trim() : hh.name;
+    if (!nextName || nextName.length > 60) {
+      throw new RangeError('Household name must be 1 to 60 characters');
+    }
+    const nextCurrency = currencyCode ? String(currencyCode).toUpperCase() : hh.currencyCode;
+    const nextFreq = budgetCycleFrequency !== undefined ? budgetCycleFrequency : hh.budgetCycleFrequency;
+    if (!VALID_CYCLE_FREQUENCIES.has(nextFreq)) {
+      throw new RangeError('budgetCycleFrequency must be MONTHLY or SEMI_MONTHLY');
+    }
+    const nextStartDay = budgetCycleStartDay !== undefined ? Number(budgetCycleStartDay) : hh.budgetCycleStartDay;
+    if (!Number.isInteger(nextStartDay) || nextStartDay < 1 || nextStartDay > 28) {
+      throw new RangeError('budgetCycleStartDay must be an integer between 1 and 28');
+    }
+
+    await query(`
+      UPDATE households
+      SET name = $1, currency_code = $2, budget_cycle_frequency = $3, budget_cycle_start_day = $4
+      WHERE id = $5
+    `, [nextName, nextCurrency, nextFreq, nextStartDay, hh.id]);
+
+    return getUserHousehold(userId);
+  }
+
+  async function createHouseholdInvite(userId, { invitedEmail = null, ttlHours = 24 } = {}) {
+    const hh = await getUserHousehold(userId);
+    if (!hh) {
+      const err = new Error('You must belong to a household to invite someone');
+      err.statusCode = 403;
+      throw err;
+    }
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + ttlHours * 60 * 60 * 1000).toISOString();
+    const cleanEmail = invitedEmail ? String(invitedEmail).trim().toLowerCase() : null;
+
+    let code = generateInviteCode();
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const clash = await queryOne(`SELECT id FROM household_invites WHERE code = $1`, [code]);
+      if (!clash) break;
+      code = generateInviteCode();
+    }
+
+    const id = crypto.randomUUID();
+    await query(`
+      INSERT INTO household_invites (id, household_id, code, invited_email, created_by, expires_at, created_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
+    `, [id, hh.id, code, cleanEmail, userId, expiresAt, now.toISOString()]);
+
+    return {
+      id,
+      householdId: hh.id,
+      householdName: hh.name,
+      code,
+      invitedEmail: cleanEmail,
+      expiresAt,
+    };
+  }
+
+  async function joinHouseholdByCode(userId, rawCode) {
+    const existing = await getUserHousehold(userId);
+    if (existing) {
+      const err = new Error('You already belong to a household. Leave it first to join another.');
+      err.statusCode = 409;
+      throw err;
+    }
+    const code = String(rawCode || '').trim().toUpperCase();
+    if (!code) {
+      const err = new Error('Invite code is required');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    return runInTransaction(async () => {
+      const invite = await queryOne(`SELECT * FROM household_invites WHERE code = $1`, [code]);
+      if (!invite || invite.used_at) {
+        const err = new Error('Invalid or already used invite code');
+        err.statusCode = 404;
+        throw err;
+      }
+      if (Date.parse(invite.expires_at) <= Date.now()) {
+        const err = new Error('Invite code has expired');
+        err.statusCode = 410;
+        throw err;
+      }
+      const now = new Date().toISOString();
+      await query(`
+        INSERT INTO household_members (household_id, user_id, role, joined_at)
+        VALUES ($1, $2, 'MEMBER', $3)
+      `, [invite.household_id, userId, now]);
+
+      await query(`
+        UPDATE household_invites SET used_at = $1, used_by = $2 WHERE id = $3
+      `, [now, userId, invite.id]);
+
+      return getUserHousehold(userId);
+    });
+  }
+
+  async function leaveHousehold(userId) {
+    const hh = await getUserHousehold(userId);
+    if (!hh) return { left: false };
+    return runInTransaction(async () => {
+      await query(`DELETE FROM household_members WHERE household_id = $1 AND user_id = $2`, [hh.id, userId]);
+      const remaining = await queryOne(`SELECT COUNT(*) AS cnt FROM household_members WHERE household_id = $1`, [hh.id]);
+      if (Number(remaining?.cnt ?? 0) === 0) {
+        await query(`DELETE FROM households WHERE id = $1`, [hh.id]);
+      }
+      return { left: true, householdId: hh.id };
+    });
+  }
+
+  async function contributeToHousehold(userId, {
+    personalAccountId,
+    householdAccountId,
+    amountMinor,
+    occurredOn = new Date().toISOString().slice(0, 10),
+    note = '',
+  }) {
+    assertPositiveIntegerMinor(amountMinor, 'amountMinor');
+    const hh = await getUserHousehold(userId);
+    if (!hh) {
+      const err = new Error('You must belong to a household to contribute');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    return runInTransaction(async () => {
+      await requireOwnedAccount(userId, personalAccountId, 'Personal account', 'personal');
+      await requireOwnedAccount(userId, householdAccountId, 'Household account', 'household');
+
+      let personalCat = await queryOne(`
+        SELECT * FROM categories
+        WHERE user_id = $1 AND household_id IS NULL AND kind = 'EXPENSE' AND LOWER(name) = 'household contribution'
+        LIMIT 1
+      `, [userId]);
+      if (!personalCat) {
+        personalCat = await createCategory(userId, {
+          name: 'Household Contribution',
+          kind: 'EXPENSE',
+          monthlyCapMinor: null,
+          icon: 'users',
+          color: '#818cf8',
+        }, 'personal');
+      }
+
+      let hhCat = await queryOne(`
+        SELECT * FROM categories
+        WHERE household_id = $1 AND kind = 'INCOME' AND is_archived = FALSE
+        ORDER BY sort_order ASC, usage_count DESC, created_at ASC
+        LIMIT 1
+      `, [hh.id]);
+      if (!hhCat) {
+        hhCat = await createCategory(userId, {
+          name: 'Partner Contribution',
+          kind: 'INCOME',
+          monthlyCapMinor: null,
+          icon: 'briefcase',
+          color: '#22c55e',
+        }, 'household');
+      }
+
+      const cleanNote = String(note || '').trim();
+      const personalTransaction = await recordTransaction(userId, {
+        type: 'EXPENSE',
+        amountMinor,
+        accountId: personalAccountId,
+        categoryId: personalCat.id,
+        occurredOn,
+        note: cleanNote || `Contribution to ${hh.name}`,
+      }, 'personal');
+
+      const householdTransaction = await recordTransaction(userId, {
+        type: 'INCOME',
+        amountMinor,
+        accountId: householdAccountId,
+        categoryId: hhCat.id,
+        occurredOn,
+        note: cleanNote || 'Household Contribution',
+      }, 'household');
+
+      return { personalTransaction, householdTransaction };
+    });
+  }
+
   async function recalculateAccountBalance(userId, accountId) {
     const row = await queryOne(`
       SELECT COALESCE(SUM(signed_amount_minor), 0) AS total_minor
       FROM ledger_entries
-      WHERE user_id = $1 AND account_id = $2 AND voided_at IS NULL
-    `, [userId, accountId]);
+      WHERE account_id = $1 AND voided_at IS NULL
+    `, [accountId]);
 
     const totalMinor = Number(row?.total_minor ?? 0);
     await query(`
-      UPDATE accounts SET cached_balance_minor = $1 WHERE id = $2 AND user_id = $3
-    `, [totalMinor, accountId, userId]);
+      UPDATE accounts SET cached_balance_minor = $1 WHERE id = $2
+    `, [totalMinor, accountId]);
     return totalMinor;
   }
 
-  async function requireOwnedAccount(userId, accountId, label = 'Account') {
-    const acc = await queryOne(`SELECT * FROM accounts WHERE id = $1 AND user_id = $2`, [accountId, userId]);
+  async function requireOwnedAccount(userId, accountId, label = 'Account', scope = 'personal') {
+    const resolved = await resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, '', 2);
+    const acc = await queryOne(`SELECT * FROM accounts WHERE id = $1 AND ${sf.sql}`, [accountId, ...sf.params]);
     if (!acc) throw new Error(`${label} not found or access denied for tenant ${userId}`);
     return acc;
   }
 
-  async function requireOwnedCategory(userId, categoryId) {
-    const cat = await queryOne(`SELECT * FROM categories WHERE id = $1 AND user_id = $2`, [categoryId, userId]);
+  async function requireOwnedCategory(userId, categoryId, scope = 'personal') {
+    const resolved = await resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, '', 2);
+    const cat = await queryOne(`SELECT * FROM categories WHERE id = $1 AND ${sf.sql}`, [categoryId, ...sf.params]);
     if (!cat) throw new Error(`Category not found or access denied for tenant ${userId}`);
     return cat;
   }
@@ -350,6 +712,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       defaultAccountId: u.default_account_id ?? null,
       homeCurrencyCode: u.home_currency_code,
       budgetCycleStartDay: Number(u.budget_cycle_start_day),
+      budgetCycleFrequency: u.budget_cycle_frequency || 'MONTHLY',
       lastUsedAccountId: u.last_used_account_id,
       hasPin: Boolean(u.pin_hash),
       emailVerified: Boolean(u.email_verified_at),
@@ -485,6 +848,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     defaultAccountId,
     homeCurrencyCode,
     budgetCycleStartDay,
+    budgetCycleFrequency,
   } = {}) {
     const user = await getUser(userId);
     if (!user) throw new Error('User not found');
@@ -540,11 +904,19 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       throw new RangeError('budgetCycleStartDay must be an integer between 1 and 28');
     }
 
+    let nextCycleFrequency = user.budgetCycleFrequency || 'MONTHLY';
+    if (budgetCycleFrequency !== undefined) {
+      if (typeof budgetCycleFrequency !== 'string' || !VALID_CYCLE_FREQUENCIES.has(budgetCycleFrequency)) {
+        throw new RangeError('budgetCycleFrequency must be MONTHLY or SEMI_MONTHLY');
+      }
+      nextCycleFrequency = budgetCycleFrequency;
+    }
+
     await query(`
       UPDATE users
       SET display_name = $1, avatar_color = $2, theme = $3, default_account_id = $4,
-          home_currency_code = $5, budget_cycle_start_day = $6
-      WHERE id = $7
+          home_currency_code = $5, budget_cycle_start_day = $6, budget_cycle_frequency = $7
+      WHERE id = $8
     `, [
       nextDisplayName,
       nextAvatarColor,
@@ -552,6 +924,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       nextDefaultAccountId,
       nextCurrency,
       nextStartDay,
+      nextCycleFrequency,
       userId,
     ]);
     return getUser(userId);
@@ -810,11 +1183,12 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     return verifyPassword(pin, row.pin_hash);
   }
 
-  async function getAccount(userId, accountId) {
-    const row = await requireOwnedAccount(userId, accountId);
+  async function getAccount(userId, accountId, scope = 'personal') {
+    const row = await requireOwnedAccount(userId, accountId, 'Account', scope);
     return {
       id: row.id,
       userId: row.user_id,
+      householdId: row.household_id ?? null,
       name: row.name,
       type: row.type,
       includeInSafeToSpend: Boolean(row.include_in_safe_to_spend),
@@ -831,9 +1205,10 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     initialBalanceMinor = 0,
     includeInSafeToSpend,
     occurredOn = new Date().toISOString().slice(0, 10),
-  }) {
+  }, scope = 'personal') {
     if (!VALID_ACCOUNT_TYPES.has(type)) throw new TypeError(`Invalid account type: ${type}`);
     assertSignedIntegerMinor(initialBalanceMinor, 'initialBalanceMinor');
+    const resolved = await resolveScope(userId, scope);
 
     const defaultSafeToSpend = includeInSafeToSpend !== undefined
       ? Boolean(includeInSafeToSpend)
@@ -842,13 +1217,15 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     return runInTransaction(async () => {
       const now = new Date().toISOString();
       await query(`
-        INSERT INTO accounts (id, user_id, name, type, include_in_safe_to_spend, cached_balance_minor, created_at)
-        VALUES ($1, $2, $3, $4, $5, 0, $6)
-      `, [id, userId, name.trim(), type, defaultSafeToSpend, now]);
+        INSERT INTO accounts (id, user_id, household_id, name, type, include_in_safe_to_spend, cached_balance_minor, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, 0, $7)
+      `, [id, userId, resolved.householdId, name.trim(), type, defaultSafeToSpend, now]);
 
-      const user = await getUser(userId);
-      if (user && !user.lastUsedAccountId) {
-        await query(`UPDATE users SET last_used_account_id = $1 WHERE id = $2`, [id, userId]);
+      if (!resolved.householdId) {
+        const user = await getUser(userId);
+        if (user && !user.lastUsedAccountId) {
+          await query(`UPDATE users SET last_used_account_id = $1 WHERE id = $2`, [id, userId]);
+        }
       }
 
       if (initialBalanceMinor !== 0) {
@@ -856,31 +1233,34 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
         const entryId = crypto.randomUUID();
         await query(`
           INSERT INTO transactions (
-            id, user_id, type, amount_minor, account_id, transfer_destination_account_id,
+            id, user_id, household_id, type, amount_minor, account_id, transfer_destination_account_id,
             category_id, occurred_on, note, created_at, updated_at
-          ) VALUES ($1, $2, 'ADJUSTMENT', $3, $4, NULL, NULL, $5, 'Opening Balance', $6, $7)
-        `, [txId, userId, initialBalanceMinor, id, occurredOn, now, now]);
+          ) VALUES ($1, $2, $3, 'ADJUSTMENT', $4, $5, NULL, NULL, $6, 'Opening Balance', $7, $8)
+        `, [txId, userId, resolved.householdId, initialBalanceMinor, id, occurredOn, now, now]);
 
         await query(`
           INSERT INTO ledger_entries (
-            id, user_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-        `, [entryId, userId, txId, id, initialBalanceMinor, occurredOn, now]);
+            id, user_id, household_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        `, [entryId, userId, resolved.householdId, txId, id, initialBalanceMinor, occurredOn, now]);
 
         await recalculateAccountBalance(userId, id);
       }
 
-      return getAccount(userId, id);
+      return getAccount(userId, id, scope);
     });
   }
 
-  async function listAccounts(userId) {
+  async function listAccounts(userId, scope = 'personal') {
+    const resolved = await resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
     const rows = await queryAll(`
-      SELECT * FROM accounts WHERE user_id = $1 AND is_archived = FALSE ORDER BY created_at ASC
-    `, [userId]);
+      SELECT * FROM accounts WHERE ${sf.sql} AND is_archived = FALSE ORDER BY created_at ASC
+    `, sf.params);
     return rows.map((row) => ({
       id: row.id,
       userId: row.user_id,
+      householdId: row.household_id ?? null,
       name: row.name,
       type: row.type,
       includeInSafeToSpend: Boolean(row.include_in_safe_to_spend),
@@ -890,8 +1270,10 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     }));
   }
 
-  async function updateAccount(userId, accountId, { name, includeInSafeToSpend, isArchived } = {}) {
-    const acc = await getAccount(userId, accountId);
+  async function updateAccount(userId, accountId, { name, includeInSafeToSpend, isArchived } = {}, scope = 'personal') {
+    const resolved = await resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, '', 5);
+    const acc = await getAccount(userId, accountId, scope);
     const nextName = name !== undefined ? String(name).trim() : acc.name;
     if (!nextName) throw new TypeError('Account name cannot be empty');
     const nextSafe = includeInSafeToSpend !== undefined ? Boolean(includeInSafeToSpend) : acc.includeInSafeToSpend;
@@ -900,17 +1282,18 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     await query(`
       UPDATE accounts
       SET name = $1, include_in_safe_to_spend = $2, is_archived = $3
-      WHERE id = $4 AND user_id = $5
-    `, [nextName, nextSafe, nextArchived, accountId, userId]);
+      WHERE id = $4 AND ${sf.sql}
+    `, [nextName, nextSafe, nextArchived, accountId, ...sf.params]);
 
-    return getAccount(userId, accountId);
+    return getAccount(userId, accountId, scope);
   }
 
-  async function getCategory(userId, categoryId) {
-    const row = await requireOwnedCategory(userId, categoryId);
+  async function getCategory(userId, categoryId, scope = 'personal') {
+    const row = await requireOwnedCategory(userId, categoryId, scope);
     return {
       id: row.id,
       userId: row.user_id,
+      householdId: row.household_id ?? null,
       name: row.name,
       kind: row.kind,
       monthlyCapMinor: row.monthly_cap_minor !== null ? Number(row.monthly_cap_minor) : null,
@@ -930,31 +1313,36 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     monthlyCapMinor = null,
     icon = 'tag',
     color = '#6366f1',
-  }) {
+  }, scope = 'personal') {
     if (!VALID_CATEGORY_KINDS.has(kind)) throw new TypeError(`Invalid category kind: ${kind}`);
     if (monthlyCapMinor !== null && monthlyCapMinor !== undefined) {
       assertPositiveIntegerMinor(monthlyCapMinor, 'monthlyCapMinor');
     }
+    const resolved = await resolveScope(userId, scope);
     const now = new Date().toISOString();
     await query(`
-      INSERT INTO categories (id, user_id, name, kind, monthly_cap_minor, icon, color, usage_count, created_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
-    `, [id, userId, name.trim(), kind, monthlyCapMinor ?? null, icon, color, now]);
+      INSERT INTO categories (id, user_id, household_id, name, kind, monthly_cap_minor, icon, color, usage_count, created_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9)
+    `, [id, userId, resolved.householdId, name.trim(), kind, monthlyCapMinor ?? null, icon, color, now]);
 
-    return getCategory(userId, id);
+    return getCategory(userId, id, scope);
   }
 
-  async function updateCategoryCap(userId, categoryId, monthlyCapMinor) {
-    await requireOwnedCategory(userId, categoryId);
+  async function updateCategoryCap(userId, categoryId, monthlyCapMinor, scope = 'personal') {
+    const resolved = await resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, '', 3);
+    await requireOwnedCategory(userId, categoryId, scope);
     if (monthlyCapMinor !== null) assertPositiveIntegerMinor(monthlyCapMinor, 'monthlyCapMinor');
     await query(`
-      UPDATE categories SET monthly_cap_minor = $1 WHERE id = $2 AND user_id = $3
-    `, [monthlyCapMinor, categoryId, userId]);
-    return getCategory(userId, categoryId);
+      UPDATE categories SET monthly_cap_minor = $1 WHERE id = $2 AND ${sf.sql}
+    `, [monthlyCapMinor, categoryId, ...sf.params]);
+    return getCategory(userId, categoryId, scope);
   }
 
-  async function updateCategory(userId, categoryId, { name, monthlyCapMinor, color, isArchived, sortOrder } = {}) {
-    const cat = await getCategory(userId, categoryId);
+  async function updateCategory(userId, categoryId, { name, monthlyCapMinor, color, isArchived, sortOrder } = {}, scope = 'personal') {
+    const resolved = await resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, '', 7);
+    const cat = await getCategory(userId, categoryId, scope);
     const nextName = name !== undefined ? String(name).trim() : cat.name;
     if (!nextName) throw new TypeError('Category name cannot be empty');
     let nextCap = cat.monthlyCapMinor;
@@ -973,27 +1361,27 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     const nextSortOrder = sortOrder !== undefined ? Number(sortOrder) : cat.sortOrder;
     const nextArchived = isArchived !== undefined ? Boolean(isArchived) : Boolean(cat.isArchived);
     await query(`
-      UPDATE categories SET name = $1, monthly_cap_minor = $2, color = $3, sort_order = $4, is_archived = $5 WHERE id = $6 AND user_id = $7
-    `, [nextName, nextCap, nextColor, nextSortOrder, nextArchived, categoryId, userId]);
-    return getCategory(userId, categoryId);
+      UPDATE categories SET name = $1, monthly_cap_minor = $2, color = $3, sort_order = $4, is_archived = $5 WHERE id = $6 AND ${sf.sql}
+    `, [nextName, nextCap, nextColor, nextSortOrder, nextArchived, categoryId, ...sf.params]);
+    return getCategory(userId, categoryId, scope);
   }
 
-  async function reorderCategories(userId, orderedIds) {
+  async function reorderCategories(userId, orderedIds, scope = 'personal') {
     if (!Array.isArray(orderedIds) || orderedIds.length === 0) {
       throw new TypeError('orderedIds must be a non-empty array');
     }
+    const resolved = await resolveScope(userId, scope);
+    const sfUpdate = scopeFilter(resolved, '', 3);
+    const sfList = scopeFilter(resolved);
     return runInTransaction(async () => {
       for (let idx = 0; idx < orderedIds.length; idx += 1) {
         const id = String(orderedIds[idx]);
-        const owned = await queryOne(`SELECT id FROM categories WHERE id = $1 AND user_id = $2`, [id, userId]);
-        if (!owned) {
-          throw new Error(`Category not found or access denied for tenant ${userId}`);
-        }
-        await query(`UPDATE categories SET sort_order = $1 WHERE id = $2 AND user_id = $3`, [idx + 1, id, userId]);
+        await requireOwnedCategory(userId, id, scope);
+        await query(`UPDATE categories SET sort_order = $1 WHERE id = $2 AND ${sfUpdate.sql}`, [idx + 1, id, ...sfUpdate.params]);
       }
       const rows = await queryAll(`
-        SELECT id, name, sort_order FROM categories WHERE user_id = $1 AND is_archived = FALSE ORDER BY sort_order ASC, usage_count DESC, name ASC
-      `, [userId]);
+        SELECT id, name, sort_order FROM categories WHERE ${sfList.sql} AND is_archived = FALSE ORDER BY sort_order ASC, usage_count DESC, name ASC
+      `, sfList.params);
       return rows.map((row) => ({
         id: row.id,
         name: row.name,
@@ -1002,25 +1390,35 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     });
   }
 
-  async function getTransaction(userId, transactionId) {
+  async function getTransaction(userId, transactionId, scope = 'personal') {
+    const resolved = await resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, 't', 2);
     const row = await queryOne(`
       SELECT t.*,
              a.name AS account_name,
              da.name AS transfer_destination_account_name,
              c.name AS category_name,
              c.icon AS category_icon,
-             c.color AS category_color
+             c.color AS category_color,
+             u.display_name AS author_display_name,
+             u.email AS author_email,
+             u.avatar_color AS author_avatar_color
       FROM transactions t
       JOIN accounts a ON a.id = t.account_id
       LEFT JOIN accounts da ON da.id = t.transfer_destination_account_id
       LEFT JOIN categories c ON c.id = t.category_id
-      WHERE t.id = $1 AND t.user_id = $2
-    `, [transactionId, userId]);
+      LEFT JOIN users u ON u.id = t.user_id
+      WHERE t.id = $1 AND ${sf.sql}
+    `, [transactionId, ...sf.params]);
 
     if (!row) throw new Error(`Transaction not found or access denied for tenant ${userId}`);
     return {
       id: row.id,
       userId: row.user_id,
+      householdId: row.household_id ?? null,
+      authorDisplayName: row.author_display_name || null,
+      authorEmail: row.author_email || null,
+      authorAvatarColor: row.author_avatar_color || '#6366f1',
       type: row.type,
       amountMinor: Number(row.amount_minor),
       accountId: row.account_id,
@@ -1050,7 +1448,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     occurredOn = new Date().toISOString().slice(0, 10),
     note = '',
     recurringRuleId = null,
-  }) {
+  }, scope = 'personal') {
     if (!VALID_TX_TYPES.has(type)) throw new TypeError(`Invalid transaction type: ${type}`);
 
     if (type === 'ADJUSTMENT') {
@@ -1060,33 +1458,36 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       assertPositiveIntegerMinor(amountMinor, 'amountMinor');
     }
 
+    const resolved = await resolveScope(userId, scope);
+
     return runInTransaction(async () => {
-      await requireOwnedAccount(userId, accountId, 'Source account');
+      await requireOwnedAccount(userId, accountId, 'Source account', scope);
       const now = new Date().toISOString();
 
       if (type === 'TRANSFER') {
         if (!transferDestinationAccountId) throw new Error('TRANSFER requires transferDestinationAccountId');
         if (transferDestinationAccountId === accountId) throw new Error('TRANSFER source and destination accounts must be different');
         if (categoryId !== null && categoryId !== undefined) throw new Error('TRANSFER must not carry a categoryId');
-        await requireOwnedAccount(userId, transferDestinationAccountId, 'Destination account');
+        await requireOwnedAccount(userId, transferDestinationAccountId, 'Destination account', scope);
       } else if (type === 'EXPENSE' || type === 'REFUND') {
         if (!categoryId) throw new Error(`${type} requires a categoryId`);
-        const cat = await requireOwnedCategory(userId, categoryId);
+        const cat = await requireOwnedCategory(userId, categoryId, scope);
         if (cat.kind !== 'EXPENSE') throw new Error(`${type} must use an EXPENSE category (got ${cat.kind})`);
       } else if (type === 'INCOME') {
         if (!categoryId) throw new Error('INCOME requires a categoryId');
-        const cat = await requireOwnedCategory(userId, categoryId);
+        const cat = await requireOwnedCategory(userId, categoryId, scope);
         if (cat.kind !== 'INCOME') throw new Error(`INCOME must use an INCOME category (got ${cat.kind})`);
       }
 
       await query(`
         INSERT INTO transactions (
-          id, user_id, type, amount_minor, account_id, transfer_destination_account_id,
+          id, user_id, household_id, type, amount_minor, account_id, transfer_destination_account_id,
           category_id, occurred_on, note, recurring_rule_id, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
       `, [
         id,
         userId,
+        resolved.householdId,
         type,
         amountMinor,
         accountId,
@@ -1101,63 +1502,72 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
 
       if (type === 'EXPENSE') {
         await query(`
-          INSERT INTO ledger_entries (id, user_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
-          VALUES ($1, $2, $3, $4, $5, $6, $7)
-        `, [crypto.randomUUID(), userId, id, accountId, -amountMinor, occurredOn, now]);
+          INSERT INTO ledger_entries (id, user_id, household_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        `, [crypto.randomUUID(), userId, resolved.householdId, id, accountId, -amountMinor, occurredOn, now]);
         await recalculateAccountBalance(userId, accountId);
       } else if (type === 'REFUND' || type === 'INCOME' || type === 'ADJUSTMENT') {
         await query(`
-          INSERT INTO ledger_entries (id, user_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
-          VALUES ($1, $2, $3, $4, $5, $6, $7)
-        `, [crypto.randomUUID(), userId, id, accountId, amountMinor, occurredOn, now]);
+          INSERT INTO ledger_entries (id, user_id, household_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        `, [crypto.randomUUID(), userId, resolved.householdId, id, accountId, amountMinor, occurredOn, now]);
         await recalculateAccountBalance(userId, accountId);
       } else if (type === 'TRANSFER') {
         await query(`
-          INSERT INTO ledger_entries (id, user_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
-          VALUES ($1, $2, $3, $4, $5, $6, $7)
-        `, [crypto.randomUUID(), userId, id, accountId, -amountMinor, occurredOn, now]);
+          INSERT INTO ledger_entries (id, user_id, household_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        `, [crypto.randomUUID(), userId, resolved.householdId, id, accountId, -amountMinor, occurredOn, now]);
         await query(`
-          INSERT INTO ledger_entries (id, user_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
-          VALUES ($1, $2, $3, $4, $5, $6, $7)
-        `, [crypto.randomUUID(), userId, id, transferDestinationAccountId, amountMinor, occurredOn, now]);
+          INSERT INTO ledger_entries (id, user_id, household_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        `, [crypto.randomUUID(), userId, resolved.householdId, id, transferDestinationAccountId, amountMinor, occurredOn, now]);
         await recalculateAccountBalance(userId, accountId);
         await recalculateAccountBalance(userId, transferDestinationAccountId);
       }
 
-      await query(`UPDATE users SET last_used_account_id = $1 WHERE id = $2`, [accountId, userId]);
+      if (!resolved.householdId) {
+        await query(`UPDATE users SET last_used_account_id = $1 WHERE id = $2`, [accountId, userId]);
+      }
       if (categoryId) {
+        const sf = scopeFilter(resolved, '', 2);
         await query(`
-          UPDATE categories SET usage_count = usage_count + 1 WHERE id = $1 AND user_id = $2
-        `, [categoryId, userId]);
+          UPDATE categories SET usage_count = usage_count + 1 WHERE id = $1 AND ${sf.sql}
+        `, [categoryId, ...sf.params]);
       }
 
-      return getTransaction(userId, id);
+      return getTransaction(userId, id, scope);
     });
   }
 
-  async function voidTransaction(userId, transactionId) {
+  async function voidTransaction(userId, transactionId, scope = 'personal') {
+    const resolved = await resolveScope(userId, scope);
+    const sfTx = scopeFilter(resolved, '', 4);
+    const sfLe = scopeFilter(resolved, '', 3);
     return runInTransaction(async () => {
-      const tx = await getTransaction(userId, transactionId);
+      const tx = await getTransaction(userId, transactionId, scope);
       if (tx.voidedAt) return tx;
       const now = new Date().toISOString();
       await query(`
-        UPDATE transactions SET voided_at = $1, updated_at = $2 WHERE id = $3 AND user_id = $4
-      `, [now, now, transactionId, userId]);
+        UPDATE transactions SET voided_at = $1, updated_at = $2 WHERE id = $3 AND ${sfTx.sql}
+      `, [now, now, transactionId, ...sfTx.params]);
       await query(`
-        UPDATE ledger_entries SET voided_at = $1 WHERE transaction_id = $2 AND user_id = $3
-      `, [now, transactionId, userId]);
+        UPDATE ledger_entries SET voided_at = $1 WHERE transaction_id = $2 AND ${sfLe.sql}
+      `, [now, transactionId, ...sfLe.params]);
 
       await recalculateAccountBalance(userId, tx.accountId);
       if (tx.transferDestinationAccountId) {
         await recalculateAccountBalance(userId, tx.transferDestinationAccountId);
       }
-      return getTransaction(userId, transactionId);
+      return getTransaction(userId, transactionId, scope);
     });
   }
 
-  async function updateTransaction(userId, transactionId, { amountMinor, categoryId, occurredOn, note } = {}) {
+  async function updateTransaction(userId, transactionId, { amountMinor, categoryId, occurredOn, note } = {}, scope = 'personal') {
+    const resolved = await resolveScope(userId, scope);
+    const sfTx = scopeFilter(resolved, '', 7);
+    const sfLe = scopeFilter(resolved, '', 4);
     return runInTransaction(async () => {
-      const tx = await getTransaction(userId, transactionId);
+      const tx = await getTransaction(userId, transactionId, scope);
       if (tx.voidedAt) throw new Error('Cannot edit a voided transaction');
       if (tx.type === 'ADJUSTMENT') throw new Error('Cannot edit a balance adjustment transaction');
 
@@ -1171,7 +1581,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
           nextCategoryId = null;
         } else {
           if (!categoryId) throw new Error(`${tx.type} requires a categoryId`);
-          const cat = await requireOwnedCategory(userId, categoryId);
+          const cat = await requireOwnedCategory(userId, categoryId, scope);
           const expectedKind = tx.type === 'INCOME' ? 'INCOME' : 'EXPENSE';
           if (cat.kind !== expectedKind) throw new Error(`${tx.type} must use a ${expectedKind} category (got ${cat.kind})`);
           nextCategoryId = categoryId;
@@ -1185,42 +1595,42 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       await query(`
         UPDATE transactions
         SET amount_minor = $1, category_id = $2, occurred_on = $3, note = $4, updated_at = $5
-        WHERE id = $6 AND user_id = $7
-      `, [nextAmount, nextCategoryId, nextOccurredOn, nextNote, now, transactionId, userId]);
+        WHERE id = $6 AND ${sfTx.sql}
+      `, [nextAmount, nextCategoryId, nextOccurredOn, nextNote, now, transactionId, ...sfTx.params]);
 
       if (tx.type === 'EXPENSE') {
         await query(`
           UPDATE ledger_entries SET signed_amount_minor = $1, occurred_on = $2
-          WHERE transaction_id = $3 AND user_id = $4 AND account_id = $5 AND voided_at IS NULL
-        `, [-nextAmount, nextOccurredOn, transactionId, userId, tx.accountId]);
+          WHERE transaction_id = $3 AND ${sfLe.sql} AND account_id = $${sfLe.nextIdx} AND voided_at IS NULL
+        `, [-nextAmount, nextOccurredOn, transactionId, ...sfLe.params, tx.accountId]);
         await recalculateAccountBalance(userId, tx.accountId);
       } else if (tx.type === 'REFUND' || tx.type === 'INCOME') {
         await query(`
           UPDATE ledger_entries SET signed_amount_minor = $1, occurred_on = $2
-          WHERE transaction_id = $3 AND user_id = $4 AND account_id = $5 AND voided_at IS NULL
-        `, [nextAmount, nextOccurredOn, transactionId, userId, tx.accountId]);
+          WHERE transaction_id = $3 AND ${sfLe.sql} AND account_id = $${sfLe.nextIdx} AND voided_at IS NULL
+        `, [nextAmount, nextOccurredOn, transactionId, ...sfLe.params, tx.accountId]);
         await recalculateAccountBalance(userId, tx.accountId);
       } else if (tx.type === 'TRANSFER') {
         await query(`
           UPDATE ledger_entries SET signed_amount_minor = $1, occurred_on = $2
-          WHERE transaction_id = $3 AND user_id = $4 AND account_id = $5 AND voided_at IS NULL
-        `, [-nextAmount, nextOccurredOn, transactionId, userId, tx.accountId]);
+          WHERE transaction_id = $3 AND ${sfLe.sql} AND account_id = $${sfLe.nextIdx} AND voided_at IS NULL
+        `, [-nextAmount, nextOccurredOn, transactionId, ...sfLe.params, tx.accountId]);
         await query(`
           UPDATE ledger_entries SET signed_amount_minor = $1, occurred_on = $2
-          WHERE transaction_id = $3 AND user_id = $4 AND account_id = $5 AND voided_at IS NULL
-        `, [nextAmount, nextOccurredOn, transactionId, userId, tx.transferDestinationAccountId]);
+          WHERE transaction_id = $3 AND ${sfLe.sql} AND account_id = $${sfLe.nextIdx} AND voided_at IS NULL
+        `, [nextAmount, nextOccurredOn, transactionId, ...sfLe.params, tx.transferDestinationAccountId]);
         await recalculateAccountBalance(userId, tx.accountId);
         await recalculateAccountBalance(userId, tx.transferDestinationAccountId);
       }
 
-      return getTransaction(userId, transactionId);
+      return getTransaction(userId, transactionId, scope);
     });
   }
 
-  async function reconcileAccountBalance(userId, accountId, actualBalanceMinor, occurredOn = new Date().toISOString().slice(0, 10), note = 'Balance Reconciliation') {
+  async function reconcileAccountBalance(userId, accountId, actualBalanceMinor, occurredOn = new Date().toISOString().slice(0, 10), note = 'Balance Reconciliation', scope = 'personal') {
     assertSignedIntegerMinor(actualBalanceMinor, 'actualBalanceMinor');
     return runInTransaction(async () => {
-      const acc = await getAccount(userId, accountId);
+      const acc = await getAccount(userId, accountId, scope);
       const deltaMinor = actualBalanceMinor - acc.cachedBalanceMinor;
       if (deltaMinor === 0) {
         return { adjusted: false, deltaMinor: 0, account: acc, transaction: null };
@@ -1231,23 +1641,25 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
         accountId,
         occurredOn,
         note,
-      });
+      }, scope);
       return {
         adjusted: true,
         deltaMinor,
-        account: await getAccount(userId, accountId),
+        account: await getAccount(userId, accountId, scope),
         transaction: tx,
       };
     });
   }
 
-  async function verifyAccountIntegrity(userId, accountId) {
-    const acc = await getAccount(userId, accountId);
+  async function verifyAccountIntegrity(userId, accountId, scope = 'personal') {
+    const resolved = await resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
+    const acc = await getAccount(userId, accountId, scope);
     const row = await queryOne(`
       SELECT COALESCE(SUM(signed_amount_minor), 0) AS ledger_sum
       FROM ledger_entries
-      WHERE user_id = $1 AND account_id = $2 AND voided_at IS NULL
-    `, [userId, accountId]);
+      WHERE ${sf.sql} AND account_id = $${sf.nextIdx} AND voided_at IS NULL
+    `, [...sf.params, accountId]);
 
     const ledgerSumMinor = Number(row?.ledger_sum ?? 0);
     return {
@@ -1259,18 +1671,21 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     };
   }
 
-  async function getRecurringRule(userId, ruleId) {
+  async function getRecurringRule(userId, ruleId, scope = 'personal') {
+    const resolved = await resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, 'r', 2);
     const row = await queryOne(`
       SELECT r.*, a.name AS account_name, c.name AS category_name
       FROM recurring_rules r
       JOIN accounts a ON a.id = r.account_id
       LEFT JOIN categories c ON c.id = r.category_id
-      WHERE r.id = $1 AND r.user_id = $2
-    `, [ruleId, userId]);
+      WHERE r.id = $1 AND ${sf.sql}
+    `, [ruleId, ...sf.params]);
     if (!row) throw new Error(`Recurring rule not found or access denied for tenant ${userId}`);
     return {
       id: row.id,
       userId: row.user_id,
+      householdId: row.household_id ?? null,
       title: row.title,
       type: row.type,
       defaultAmountMinor: Number(row.default_amount_minor),
@@ -1295,24 +1710,26 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     categoryId = null,
     frequency = 'MONTHLY',
     nextDueDate,
-  }) {
+  }, scope = 'personal') {
     if (!VALID_FREQUENCIES.has(frequency)) throw new TypeError(`Invalid frequency: ${frequency}`);
     assertPositiveIntegerMinor(defaultAmountMinor, 'defaultAmountMinor');
-    await requireOwnedAccount(userId, accountId, 'Account');
+    const resolved = await resolveScope(userId, scope);
+    await requireOwnedAccount(userId, accountId, 'Account', scope);
     if (type === 'TRANSFER') {
-      await requireOwnedAccount(userId, transferDestinationAccountId, 'Destination account');
+      await requireOwnedAccount(userId, transferDestinationAccountId, 'Destination account', scope);
     } else if (categoryId) {
-      await requireOwnedCategory(userId, categoryId);
+      await requireOwnedCategory(userId, categoryId, scope);
     }
     const now = new Date().toISOString();
     await query(`
       INSERT INTO recurring_rules (
-        id, user_id, title, type, default_amount_minor, account_id,
+        id, user_id, household_id, title, type, default_amount_minor, account_id,
         transfer_destination_account_id, category_id, frequency, next_due_date, is_active, created_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, TRUE, $11)
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, TRUE, $12)
     `, [
       id,
       userId,
+      resolved.householdId,
       title.trim(),
       type,
       defaultAmountMinor,
@@ -1324,12 +1741,14 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       now,
     ]);
 
-    return getRecurringRule(userId, id);
+    return getRecurringRule(userId, id, scope);
   }
 
-  async function postRecurringRule(userId, ruleId, overrides = {}) {
+  async function postRecurringRule(userId, ruleId, overrides = {}, scope = 'personal') {
+    const resolved = await resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, '', 3);
     return runInTransaction(async () => {
-      const rule = await getRecurringRule(userId, ruleId);
+      const rule = await getRecurringRule(userId, ruleId, scope);
       const amountMinor = overrides.amountMinor !== undefined ? overrides.amountMinor : rule.defaultAmountMinor;
       const occurredOn = overrides.occurredOn || rule.nextDueDate;
       const note = overrides.note !== undefined ? overrides.note : `${rule.title} (1-Tap Recurring)`;
@@ -1343,27 +1762,29 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
         occurredOn,
         note,
         recurringRuleId: rule.id,
-      });
+      }, scope);
 
       const updatedNextDue = advanceDueDate(rule.nextDueDate, rule.frequency);
       await query(`
-        UPDATE recurring_rules SET next_due_date = $1 WHERE id = $2 AND user_id = $3
-      `, [updatedNextDue, rule.id, userId]);
+        UPDATE recurring_rules SET next_due_date = $1 WHERE id = $2 AND ${sf.sql}
+      `, [updatedNextDue, rule.id, ...sf.params]);
 
       return {
         transaction: tx,
-        rule: await getRecurringRule(userId, rule.id),
+        rule: await getRecurringRule(userId, rule.id, scope),
       };
     });
   }
 
-  async function skipRecurringRuleCycle(userId, ruleId) {
-    const rule = await getRecurringRule(userId, ruleId);
+  async function skipRecurringRuleCycle(userId, ruleId, scope = 'personal') {
+    const resolved = await resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, '', 3);
+    const rule = await getRecurringRule(userId, ruleId, scope);
     const updatedNextDue = advanceDueDate(rule.nextDueDate, rule.frequency);
     await query(`
-      UPDATE recurring_rules SET next_due_date = $1 WHERE id = $2 AND user_id = $3
-    `, [updatedNextDue, rule.id, userId]);
-    return getRecurringRule(userId, rule.id);
+      UPDATE recurring_rules SET next_due_date = $1 WHERE id = $2 AND ${sf.sql}
+    `, [updatedNextDue, rule.id, ...sf.params]);
+    return getRecurringRule(userId, rule.id, scope);
   }
 
   async function updateRecurringRule(userId, ruleId, {
@@ -1373,18 +1794,20 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     categoryId,
     nextDueDate,
     isActive,
-  } = {}) {
-    const rule = await getRecurringRule(userId, ruleId);
+  } = {}, scope = 'personal') {
+    const resolved = await resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, '', 8);
+    const rule = await getRecurringRule(userId, ruleId, scope);
     const nextTitle = title !== undefined ? String(title).trim() : rule.title;
     if (!nextTitle) throw new TypeError('Recurring rule title cannot be empty');
     const nextAmount = defaultAmountMinor !== undefined ? defaultAmountMinor : rule.defaultAmountMinor;
     assertPositiveIntegerMinor(nextAmount, 'defaultAmountMinor');
 
     const nextAccountId = accountId !== undefined ? accountId : rule.accountId;
-    await requireOwnedAccount(userId, nextAccountId, 'Account');
+    await requireOwnedAccount(userId, nextAccountId, 'Account', scope);
 
     const nextCategoryId = categoryId !== undefined ? categoryId : rule.categoryId;
-    if (nextCategoryId) await requireOwnedCategory(userId, nextCategoryId);
+    if (nextCategoryId) await requireOwnedCategory(userId, nextCategoryId, scope);
 
     const nextDue = nextDueDate !== undefined ? String(nextDueDate) : rule.nextDueDate;
     const nextActive = isActive !== undefined ? Boolean(isActive) : rule.isActive;
@@ -1392,18 +1815,30 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     await query(`
       UPDATE recurring_rules
       SET title = $1, default_amount_minor = $2, account_id = $3, category_id = $4, next_due_date = $5, is_active = $6
-      WHERE id = $7 AND user_id = $8
-    `, [nextTitle, nextAmount, nextAccountId, nextCategoryId, nextDue, nextActive, ruleId, userId]);
+      WHERE id = $7 AND ${sf.sql}
+    `, [nextTitle, nextAmount, nextAccountId, nextCategoryId, nextDue, nextActive, ruleId, ...sf.params]);
 
-    return getRecurringRule(userId, ruleId);
+    return getRecurringRule(userId, ruleId, scope);
   }
 
-  async function getCycleDashboard(userId, referenceDateStr = new Date().toISOString().slice(0, 10)) {
+  async function getCycleDashboard(userId, referenceDateStr = new Date().toISOString().slice(0, 10), scope = 'personal') {
     const user = await getUser(userId);
     if (!user) throw new Error('User not found');
+    const resolved = await resolveScope(userId, scope);
+    const household = resolved.household || await getUserHousehold(userId);
+    const sf = scopeFilter(resolved);
+    const sfTx = scopeFilter(resolved, 't');
+    const sfRule = scopeFilter(resolved, 'r');
 
-    const { cycleStart, cycleEnd } = getBudgetCycleWindow(referenceDateStr, user.budgetCycleStartDay);
-    const accounts = await listAccounts(userId);
+    const cycleStartDay = resolved.household ? resolved.household.budgetCycleStartDay : user.budgetCycleStartDay;
+    const cycleFrequency = resolved.household ? resolved.household.budgetCycleFrequency : user.budgetCycleFrequency;
+
+    const { cycleStart, cycleEnd } = getBudgetCycleWindow(
+      referenceDateStr,
+      cycleStartDay,
+      cycleFrequency
+    );
+    const accounts = await listAccounts(userId, scope);
 
     let safeLiquidAssetsMinor = 0;
     let netLiquidityMinor = 0;
@@ -1421,13 +1856,13 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     const periodRows = await queryAll(`
       SELECT type, category_id, COALESCE(SUM(amount_minor), 0) AS sum_minor
       FROM transactions
-      WHERE user_id = $1
+      WHERE ${sf.sql}
         AND voided_at IS NULL
-        AND occurred_on >= $2
-        AND occurred_on <= $3
+        AND occurred_on >= $${sf.nextIdx}
+        AND occurred_on <= $${sf.nextIdx + 1}
         AND type IN ('INCOME', 'EXPENSE', 'REFUND')
       GROUP BY type, category_id
-    `, [userId, cycleStart, cycleEnd]);
+    `, [...sf.params, cycleStart, cycleEnd]);
 
     let totalIncomeMinor = 0;
     let totalSpentMinor = 0;
@@ -1450,19 +1885,20 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     const prevRefDt = new Date(Date.UTC(csY, csM - 1, csD - 1));
     const { cycleStart: prevCycleStart, cycleEnd: prevCycleEnd } = getBudgetCycleWindow(
       prevRefDt.toISOString().slice(0, 10),
-      user.budgetCycleStartDay
+      cycleStartDay,
+      cycleFrequency
     );
 
     const prevPeriodRows = await queryAll(`
       SELECT type, category_id, COALESCE(SUM(amount_minor), 0) AS sum_minor
       FROM transactions
-      WHERE user_id = $1
+      WHERE ${sf.sql}
         AND voided_at IS NULL
-        AND occurred_on >= $2
-        AND occurred_on <= $3
+        AND occurred_on >= $${sf.nextIdx}
+        AND occurred_on <= $${sf.nextIdx + 1}
         AND type IN ('INCOME', 'EXPENSE', 'REFUND')
       GROUP BY type, category_id
-    `, [userId, prevCycleStart, prevCycleEnd]);
+    `, [...sf.params, prevCycleStart, prevCycleEnd]);
 
     let previousTotalIncomeMinor = 0;
     let previousTotalSpentMinor = 0;
@@ -1482,12 +1918,12 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     }
 
     const rawCategories = await queryAll(`
-      SELECT * FROM categories WHERE user_id = $1 AND is_archived = FALSE ORDER BY sort_order ASC, usage_count DESC, name ASC
-    `, [userId]);
+      SELECT * FROM categories WHERE ${sf.sql} AND is_archived = FALSE ORDER BY sort_order ASC, usage_count DESC, name ASC
+    `, sf.params);
 
     const archivedCategories = (await queryAll(`
-      SELECT * FROM categories WHERE user_id = $1 AND is_archived = TRUE ORDER BY name ASC
-    `, [userId])).map((c) => ({
+      SELECT * FROM categories WHERE ${sf.sql} AND is_archived = TRUE ORDER BY name ASC
+    `, sf.params)).map((c) => ({
       id: c.id,
       name: c.name,
       kind: c.kind,
@@ -1524,9 +1960,9 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       FROM recurring_rules r
       JOIN accounts a ON a.id = r.account_id
       LEFT JOIN categories c ON c.id = r.category_id
-      WHERE r.user_id = $1 AND r.is_active = TRUE
+      WHERE ${sfRule.sql} AND r.is_active = TRUE
       ORDER BY r.next_due_date ASC
-    `, [userId]);
+    `, sfRule.params);
 
     let unpaidRecurringMinor = 0;
     const dueRecurringRules = recurringRows.map((r) => {
@@ -1556,18 +1992,27 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
              da.name AS transfer_destination_account_name,
              c.name AS category_name,
              c.icon AS category_icon,
-             c.color AS category_color
+             c.color AS category_color,
+             u.display_name AS author_display_name,
+             u.email AS author_email,
+             u.avatar_color AS author_avatar_color
       FROM transactions t
       JOIN accounts a ON a.id = t.account_id
       LEFT JOIN accounts da ON da.id = t.transfer_destination_account_id
       LEFT JOIN categories c ON c.id = t.category_id
-      WHERE t.user_id = $1
+      LEFT JOIN users u ON u.id = t.user_id
+      WHERE ${sfTx.sql}
       ORDER BY t.occurred_on DESC, t.created_at DESC
       LIMIT 100
-    `, [userId]);
+    `, sfTx.params);
 
     const recentTransactions = txRows.map((row) => ({
       id: row.id,
+      userId: row.user_id,
+      householdId: row.household_id ?? null,
+      authorDisplayName: row.author_display_name || null,
+      authorEmail: row.author_email || null,
+      authorAvatarColor: row.author_avatar_color || '#6366f1',
       type: row.type,
       amountMinor: Number(row.amount_minor),
       accountId: row.account_id,
@@ -1584,11 +2029,13 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     }));
 
     const expenseCategories = categories.filter((c) => c.kind === 'EXPENSE');
-    const smartDefaultAccountId = user.lastUsedAccountId || (accounts[0]?.id ?? null);
+    const smartDefaultAccountId = (!resolved.householdId && user.lastUsedAccountId) || (accounts[0]?.id ?? null);
     const smartDefaultCategoryId = expenseCategories[0]?.id ?? null;
 
     return {
-      user,
+      scope: resolved.scope,
+      household,
+      user: { ...user, household },
       cycleStart,
       cycleEnd,
       prevCycleStart,
@@ -1616,12 +2063,14 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     };
   }
 
-  async function listTransactions(userId, { limit = 30, offset = 0, type = 'ALL', search = '' } = {}) {
+  async function listTransactions(userId, { limit = 30, offset = 0, type = 'ALL', search = '', scope = 'personal' } = {}) {
     const safeLimit = Math.max(1, Math.min(100, Number(limit) || 30));
     const safeOffset = Math.max(0, Number(offset) || 0);
-    const whereClauses = ['t.user_id = $1'];
-    const params = [userId];
-    let pIdx = 2;
+    const resolved = await resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, 't');
+    const whereClauses = [sf.sql];
+    const params = [...sf.params];
+    let pIdx = sf.nextIdx;
 
     if (type === 'EXPENSE') {
       whereClauses.push(`t.type IN ('EXPENSE', 'REFUND')`);
@@ -1661,11 +2110,15 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
              da.name AS transfer_destination_account_name,
              c.name AS category_name,
              c.icon AS category_icon,
-             c.color AS category_color
+             c.color AS category_color,
+             u.display_name AS author_display_name,
+             u.email AS author_email,
+             u.avatar_color AS author_avatar_color
       FROM transactions t
       JOIN accounts a ON a.id = t.account_id
       LEFT JOIN accounts da ON da.id = t.transfer_destination_account_id
       LEFT JOIN categories c ON c.id = t.category_id
+      LEFT JOIN users u ON u.id = t.user_id
       WHERE ${whereSql}
       ORDER BY t.occurred_on DESC, t.created_at DESC
       LIMIT $${pIdx} OFFSET $${pIdx + 1}
@@ -1673,6 +2126,11 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
 
     const items = rows.map((row) => ({
       id: row.id,
+      userId: row.user_id,
+      householdId: row.household_id ?? null,
+      authorDisplayName: row.author_display_name || null,
+      authorEmail: row.author_email || null,
+      authorAvatarColor: row.author_avatar_color || '#6366f1',
       type: row.type,
       amountMinor: Number(row.amount_minor),
       accountId: row.account_id,
@@ -1697,7 +2155,9 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     };
   }
 
-  async function exportLedgerCsv(userId) {
+  async function exportLedgerCsv(userId, scope = 'personal') {
+    const resolved = await resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, 'le');
     const rows = await queryAll(`
       SELECT le.id AS entry_id,
              le.transaction_id,
@@ -1711,9 +2171,9 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       JOIN transactions t ON t.id = le.transaction_id
       JOIN accounts a ON a.id = le.account_id
       LEFT JOIN categories c ON c.id = t.category_id
-      WHERE le.user_id = $1 AND le.voided_at IS NULL
+      WHERE ${sf.sql} AND le.voided_at IS NULL
       ORDER BY le.occurred_on ASC, le.created_at ASC
-    `, [userId]);
+    `, sf.params);
 
     const header = 'entry_id,transaction_id,occurred_on,type,account_name,category_name,signed_amount_minor,formatted_amount,note';
     const lines = [header];
@@ -1750,6 +2210,14 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     renewSessionIfNeeded,
     deleteSessionByToken,
     getUser,
+    getUserHousehold,
+    listHouseholdMemberIds,
+    createHousehold,
+    updateHouseholdSettings,
+    createHouseholdInvite,
+    joinHouseholdByCode,
+    leaveHousehold,
+    contributeToHousehold,
     updateUserProfile,
     updateUserSettings,
     changePassword,

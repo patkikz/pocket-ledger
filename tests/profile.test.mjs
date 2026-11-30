@@ -258,13 +258,14 @@ test('HTTP PATCH /api/profile and POST /api/auth/change-password enforce auth, v
       method: 'PATCH',
       url: '/api/profile',
       headers: { 'content-type': 'application/json', cookie },
-      body: { displayName: 'Pat', avatarColor: '#f59e0b', theme: 'light', homeCurrencyCode: 'EUR' },
+      body: { displayName: 'Pat', avatarColor: '#f59e0b', theme: 'light', homeCurrencyCode: 'EUR', budgetCycleFrequency: 'SEMI_MONTHLY' },
     });
     assert.equal(patchRes.status, 200);
     assert.equal(patchRes.json().user.displayName, 'Pat');
     assert.equal(patchRes.json().user.avatarColor, '#f59e0b');
     assert.equal(patchRes.json().user.theme, 'light');
     assert.equal(patchRes.json().user.homeCurrencyCode, 'EUR');
+    assert.equal(patchRes.json().user.budgetCycleFrequency, 'SEMI_MONTHLY');
 
     const badTheme = await invokeHandler(handler, {
       method: 'PATCH',

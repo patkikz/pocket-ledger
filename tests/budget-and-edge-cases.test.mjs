@@ -125,3 +125,50 @@ test('Criterion #4: Refunds reduce net category spending without inflating incom
   assert.equal(cycleBAfter.totalIncomeMinor, 0);
   assert.equal(cycleBAfter.totalSpentMinor, -10000);
 });
+
+test('Semi-monthly budget cycles split months into 1st-15th and 16th-End with accurate cycle-over-cycle deltas', () => {
+  const ledger = createLedgerDb(':memory:');
+  const user = ledger.createUser({ email: 'semi@example.com', homeCurrencyCode: 'PHP' });
+  const updated = ledger.updateUserProfile(user.id, { budgetCycleFrequency: 'SEMI_MONTHLY' });
+  assert.equal(updated.budgetCycleFrequency, 'SEMI_MONTHLY');
+
+  assert.deepEqual(ledger.getBudgetCycleWindow('2026-11-10', 1, 'SEMI_MONTHLY'), {
+    cycleStart: '2026-11-01',
+    cycleEnd: '2026-11-15',
+  });
+  assert.deepEqual(ledger.getBudgetCycleWindow('2026-11-20', 1, 'SEMI_MONTHLY'), {
+    cycleStart: '2026-11-16',
+    cycleEnd: '2026-11-30',
+  });
+  assert.deepEqual(ledger.getBudgetCycleWindow('2024-02-20', 1, 'SEMI_MONTHLY'), {
+    cycleStart: '2024-02-16',
+    cycleEnd: '2024-02-29',
+  });
+
+  const wallet = ledger.createAccount(user.id, { name: 'Payroll', type: 'CASH_CHECKING', initialBalanceMinor: 500000, occurredOn: '2026-11-01' });
+  const groceries = ledger.createCategory(user.id, { name: 'Groceries', kind: 'EXPENSE', monthlyCapMinor: 100000 });
+
+  ledger.recordTransaction(user.id, {
+    type: 'EXPENSE',
+    amountMinor: 25000,
+    accountId: wallet.id,
+    categoryId: groceries.id,
+    occurredOn: '2026-11-15',
+    note: 'First half groceries',
+  });
+  ledger.recordTransaction(user.id, {
+    type: 'EXPENSE',
+    amountMinor: 40000,
+    accountId: wallet.id,
+    categoryId: groceries.id,
+    occurredOn: '2026-11-16',
+    note: 'Second half groceries',
+  });
+
+  const secondHalf = ledger.getCycleDashboard(user.id, '2026-11-25');
+  assert.equal(secondHalf.cycleStart, '2026-11-16');
+  assert.equal(secondHalf.cycleEnd, '2026-11-30');
+  assert.equal(secondHalf.totalSpentMinor, 40000);
+  assert.equal(secondHalf.previousTotalSpentMinor, 25000);
+  assert.equal(secondHalf.spentDeltaMinor, 15000);
+});

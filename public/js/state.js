@@ -15,6 +15,7 @@ export const state = {
   authMode: 'login',
   currencyCode: 'USD',
   referenceDate: getTodayIsoDate(),
+  activeScope: 'personal',
   activeView: 'home',
   activeAccountTab: 'preferences',
   historyFilter: 'ALL',
@@ -145,8 +146,24 @@ export function switchView(viewName, { push = true, accountTab = state.activeAcc
   if (onViewChange) onViewChange(viewName);
 }
 
+const SCOPED_API_PREFIXES = [
+  '/api/dashboard',
+  '/api/transactions',
+  '/api/accounts',
+  '/api/categories',
+  '/api/recurring',
+  '/api/export.csv',
+];
+
+export function withScope(url, scope = state.activeScope) {
+  if (scope !== 'household') return url;
+  const isScoped = SCOPED_API_PREFIXES.some((p) => url.startsWith(p));
+  if (!isScoped || /[?&]scope=/.test(url)) return url;
+  return url + (url.includes('?') ? '&' : '?') + 'scope=household';
+}
+
 export async function apiFetch(url, opts = {}) {
-  const res = await fetch(url, opts);
+  const res = await fetch(withScope(url), opts);
   if (res.status === 401) {
     if (onAuthRequired) onAuthRequired();
     const err = new Error('Authentication required');

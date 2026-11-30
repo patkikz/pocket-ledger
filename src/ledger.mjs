@@ -10,6 +10,7 @@ const VALID_FREQUENCIES = new Set(['MONTHLY', 'WEEKLY', 'YEARLY']);
 export const DEMO_EMAILS = new Set(['patrick@pocketledger.app', 'alex.isolated@pocketledger.app']);
 export const VALID_AVATAR_COLORS = new Set(['#6366f1', '#10b981', '#f59e0b', '#f43f5e', '#38bdf8', '#a855f7']);
 export const VALID_THEMES = new Set(['system', 'dark', 'light']);
+export const VALID_CYCLE_FREQUENCIES = new Set(['MONTHLY', 'SEMI_MONTHLY']);
 const DEFAULT_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const STARTER_CATEGORIES = [
   { name: 'Groceries', kind: 'EXPENSE', monthlyCapMinor: 50000, icon: 'shopping-bag', color: '#10b981' },
@@ -101,6 +102,7 @@ export function createLedgerDb(dbPath = ':memory:') {
       default_account_id TEXT,
       home_currency_code TEXT NOT NULL DEFAULT 'USD',
       budget_cycle_start_day INTEGER NOT NULL DEFAULT 1 CHECK (budget_cycle_start_day BETWEEN 1 AND 28),
+      budget_cycle_frequency TEXT NOT NULL DEFAULT 'MONTHLY',
       last_used_account_id TEXT,
       created_at TEXT NOT NULL
     );
@@ -211,6 +213,40 @@ export function createLedgerDb(dbPath = ':memory:') {
     );
 
     CREATE INDEX IF NOT EXISTS idx_email_verification_codes_user ON email_verification_codes(user_id);
+
+    CREATE TABLE IF NOT EXISTS households (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      currency_code TEXT NOT NULL DEFAULT 'USD',
+      budget_cycle_frequency TEXT NOT NULL DEFAULT 'MONTHLY',
+      budget_cycle_start_day INTEGER NOT NULL DEFAULT 1 CHECK (budget_cycle_start_day BETWEEN 1 AND 28),
+      created_by TEXT NOT NULL REFERENCES users(id),
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS household_members (
+      household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      role TEXT NOT NULL DEFAULT 'MEMBER' CHECK (role IN ('OWNER', 'MEMBER')),
+      joined_at TEXT NOT NULL,
+      PRIMARY KEY (household_id, user_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_household_members_user ON household_members(user_id);
+
+    CREATE TABLE IF NOT EXISTS household_invites (
+      id TEXT PRIMARY KEY,
+      household_id TEXT NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+      code TEXT NOT NULL UNIQUE,
+      invited_email TEXT,
+      created_by TEXT NOT NULL REFERENCES users(id),
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      used_by TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_household_invites_code ON household_invites(code);
   `);
 
   const userColumns = db.prepare(`PRAGMA table_info(users)`).all();
@@ -236,6 +272,9 @@ export function createLedgerDb(dbPath = ':memory:') {
   if (!userColumns.some((col) => col.name === 'pin_hash')) {
     db.exec(`ALTER TABLE users ADD COLUMN pin_hash TEXT`);
   }
+  if (!userColumns.some((col) => col.name === 'budget_cycle_frequency')) {
+    db.exec(`ALTER TABLE users ADD COLUMN budget_cycle_frequency TEXT NOT NULL DEFAULT 'MONTHLY'`);
+  }
 
   const categoryColumns = db.prepare(`PRAGMA table_info(categories)`).all();
   if (!categoryColumns.some((col) => col.name === 'is_archived')) {
@@ -243,6 +282,13 @@ export function createLedgerDb(dbPath = ':memory:') {
   }
   if (!categoryColumns.some((col) => col.name === 'sort_order')) {
     db.exec(`ALTER TABLE categories ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 999999`);
+  }
+
+  for (const tbl of ['accounts', 'categories', 'recurring_rules', 'transactions', 'ledger_entries']) {
+    const cols = db.prepare(`PRAGMA table_info(${tbl})`).all();
+    if (!cols.some((col) => col.name === 'household_id')) {
+      db.exec(`ALTER TABLE ${tbl} ADD COLUMN household_id TEXT`);
+    }
   }
 
   let txDepth = 0;
@@ -278,33 +324,345 @@ export function createLedgerDb(dbPath = ':memory:') {
     }
   }
 
+  function getUserHousehold(userId) {
+    const membership = db.prepare(`
+      SELECT h.*, hm.role
+      FROM household_members hm
+      JOIN households h ON h.id = hm.household_id
+      WHERE hm.user_id = ?
+      LIMIT 1
+    `).get(userId);
+    if (!membership) return null;
+
+    const members = db.prepare(`
+      SELECT hm.user_id, hm.role, hm.joined_at, u.display_name, u.email, u.avatar_color
+      FROM household_members hm
+      JOIN users u ON u.id = hm.user_id
+      WHERE hm.household_id = ?
+      ORDER BY hm.joined_at ASC
+    `).all(membership.id).map((m) => ({
+      userId: m.user_id,
+      role: m.role,
+      joinedAt: m.joined_at,
+      displayName: m.display_name || null,
+      email: m.email,
+      avatarColor: m.avatar_color || '#6366f1',
+    }));
+
+    return {
+      id: membership.id,
+      name: membership.name,
+      currencyCode: membership.currency_code,
+      budgetCycleFrequency: membership.budget_cycle_frequency || 'MONTHLY',
+      budgetCycleStartDay: Number(membership.budget_cycle_start_day || 1),
+      role: membership.role,
+      members,
+    };
+  }
+
+  function listHouseholdMemberIds(householdId) {
+    if (!householdId) return [];
+    return db.prepare(`SELECT user_id FROM household_members WHERE household_id = ?`).all(householdId).map((r) => r.user_id);
+  }
+
+  function resolveScope(userId, scope = 'personal') {
+    if (scope === 'household') {
+      const hh = getUserHousehold(userId);
+      if (!hh) {
+        const err = new Error('You are not a member of a household');
+        err.statusCode = 403;
+        throw err;
+      }
+      return { scope: 'household', userId, householdId: hh.id, household: hh };
+    }
+    return { scope: 'personal', userId, householdId: null, household: null };
+  }
+
+  function scopeFilter(resolved, alias = '') {
+    const prefix = alias ? `${alias}.` : '';
+    if (resolved.householdId) {
+      return { sql: `${prefix}household_id = ?`, params: [resolved.householdId] };
+    }
+    return { sql: `${prefix}user_id = ? AND ${prefix}household_id IS NULL`, params: [resolved.userId] };
+  }
+
+  function generateInviteCode() {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let code = '';
+    const bytes = crypto.randomBytes(6);
+    for (let i = 0; i < 6; i += 1) {
+      code += chars[bytes[i] % chars.length];
+    }
+    return code;
+  }
+
+  function createHousehold(userId, { name = 'Our Household' } = {}) {
+    const existing = getUserHousehold(userId);
+    if (existing) {
+      const err = new Error('You already belong to a household');
+      err.statusCode = 409;
+      throw err;
+    }
+    const user = getUser(userId);
+    if (!user) throw new Error('User not found');
+    const cleanName = String(name || '').trim() || 'Our Household';
+    if (cleanName.length > 60) {
+      throw new RangeError('Household name must be 60 characters or fewer');
+    }
+
+    return runInTransaction(() => {
+      const id = crypto.randomUUID();
+      const now = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO households (id, name, currency_code, budget_cycle_frequency, budget_cycle_start_day, created_by, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(id, cleanName, user.homeCurrencyCode, user.budgetCycleFrequency || 'MONTHLY', user.budgetCycleStartDay || 1, userId, now);
+
+      db.prepare(`
+        INSERT INTO household_members (household_id, user_id, role, joined_at)
+        VALUES (?, ?, 'OWNER', ?)
+      `).run(id, userId, now);
+
+      const starters = [
+        { name: 'Groceries', kind: 'EXPENSE', monthlyCapMinor: 50000, icon: 'shopping-cart', color: '#10b981' },
+        { name: 'Dining Out', kind: 'EXPENSE', monthlyCapMinor: 25000, icon: 'utensils', color: '#f59e0b' },
+        { name: 'Transport', kind: 'EXPENSE', monthlyCapMinor: 15000, icon: 'car', color: '#3b82f6' },
+        { name: 'Utilities', kind: 'EXPENSE', monthlyCapMinor: 20000, icon: 'zap', color: '#8b5cf6' },
+        { name: 'Salary / Pool', kind: 'INCOME', monthlyCapMinor: null, icon: 'briefcase', color: '#22c55e' },
+      ];
+      for (let i = 0; i < starters.length; i += 1) {
+        const s = starters[i];
+        db.prepare(`
+          INSERT INTO categories (id, user_id, household_id, name, kind, monthly_cap_minor, icon, color, usage_count, sort_order, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        `).run(crypto.randomUUID(), userId, id, s.name, s.kind, s.monthlyCapMinor, s.icon, s.color, i + 1, now);
+      }
+
+      return getUserHousehold(userId);
+    });
+  }
+
+  function updateHouseholdSettings(userId, { name, currencyCode, budgetCycleFrequency, budgetCycleStartDay } = {}) {
+    const hh = getUserHousehold(userId);
+    if (!hh) {
+      const err = new Error('You are not a member of a household');
+      err.statusCode = 404;
+      throw err;
+    }
+    const nextName = name !== undefined ? String(name).trim() : hh.name;
+    if (!nextName || nextName.length > 60) {
+      throw new RangeError('Household name must be 1 to 60 characters');
+    }
+    const nextCurrency = currencyCode ? String(currencyCode).toUpperCase() : hh.currencyCode;
+    const nextFreq = budgetCycleFrequency !== undefined ? budgetCycleFrequency : hh.budgetCycleFrequency;
+    if (!VALID_CYCLE_FREQUENCIES.has(nextFreq)) {
+      throw new RangeError('budgetCycleFrequency must be MONTHLY or SEMI_MONTHLY');
+    }
+    const nextStartDay = budgetCycleStartDay !== undefined ? Number(budgetCycleStartDay) : hh.budgetCycleStartDay;
+    if (!Number.isInteger(nextStartDay) || nextStartDay < 1 || nextStartDay > 28) {
+      throw new RangeError('budgetCycleStartDay must be an integer between 1 and 28');
+    }
+
+    db.prepare(`
+      UPDATE households
+      SET name = ?, currency_code = ?, budget_cycle_frequency = ?, budget_cycle_start_day = ?
+      WHERE id = ?
+    `).run(nextName, nextCurrency, nextFreq, nextStartDay, hh.id);
+
+    return getUserHousehold(userId);
+  }
+
+  function createHouseholdInvite(userId, { invitedEmail = null, ttlHours = 24 } = {}) {
+    const hh = getUserHousehold(userId);
+    if (!hh) {
+      const err = new Error('You must belong to a household to invite someone');
+      err.statusCode = 403;
+      throw err;
+    }
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + ttlHours * 60 * 60 * 1000).toISOString();
+    const cleanEmail = invitedEmail ? String(invitedEmail).trim().toLowerCase() : null;
+
+    let code = generateInviteCode();
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const clash = db.prepare(`SELECT id FROM household_invites WHERE code = ?`).get(code);
+      if (!clash) break;
+      code = generateInviteCode();
+    }
+
+    const id = crypto.randomUUID();
+    db.prepare(`
+      INSERT INTO household_invites (id, household_id, code, invited_email, created_by, expires_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, hh.id, code, cleanEmail, userId, expiresAt, now.toISOString());
+
+    return {
+      id,
+      householdId: hh.id,
+      householdName: hh.name,
+      code,
+      invitedEmail: cleanEmail,
+      expiresAt,
+    };
+  }
+
+  function joinHouseholdByCode(userId, rawCode) {
+    const existing = getUserHousehold(userId);
+    if (existing) {
+      const err = new Error('You already belong to a household. Leave it first to join another.');
+      err.statusCode = 409;
+      throw err;
+    }
+    const code = String(rawCode || '').trim().toUpperCase();
+    if (!code) {
+      const err = new Error('Invite code is required');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    return runInTransaction(() => {
+      const invite = db.prepare(`SELECT * FROM household_invites WHERE code = ?`).get(code);
+      if (!invite || invite.used_at) {
+        const err = new Error('Invalid or already used invite code');
+        err.statusCode = 404;
+        throw err;
+      }
+      if (Date.parse(invite.expires_at) <= Date.now()) {
+        const err = new Error('Invite code has expired');
+        err.statusCode = 410;
+        throw err;
+      }
+      const now = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO household_members (household_id, user_id, role, joined_at)
+        VALUES (?, ?, 'MEMBER', ?)
+      `).run(invite.household_id, userId, now);
+
+      db.prepare(`
+        UPDATE household_invites SET used_at = ?, used_by = ? WHERE id = ?
+      `).run(now, userId, invite.id);
+
+      return getUserHousehold(userId);
+    });
+  }
+
+  function leaveHousehold(userId) {
+    const hh = getUserHousehold(userId);
+    if (!hh) return { left: false };
+    return runInTransaction(() => {
+      db.prepare(`DELETE FROM household_members WHERE household_id = ? AND user_id = ?`).run(hh.id, userId);
+      const remaining = db.prepare(`SELECT COUNT(*) AS cnt FROM household_members WHERE household_id = ?`).get(hh.id);
+      if (Number(remaining?.cnt ?? 0) === 0) {
+        db.prepare(`DELETE FROM households WHERE id = ?`).run(hh.id);
+      }
+      return { left: true, householdId: hh.id };
+    });
+  }
+
+  function contributeToHousehold(userId, {
+    personalAccountId,
+    householdAccountId,
+    amountMinor,
+    occurredOn = new Date().toISOString().slice(0, 10),
+    note = '',
+  }) {
+    assertPositiveIntegerMinor(amountMinor, 'amountMinor');
+    const hh = getUserHousehold(userId);
+    if (!hh) {
+      const err = new Error('You must belong to a household to contribute');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    return runInTransaction(() => {
+      requireOwnedAccount(userId, personalAccountId, 'Personal account', 'personal');
+      requireOwnedAccount(userId, householdAccountId, 'Household account', 'household');
+
+      let personalCat = db.prepare(`
+        SELECT * FROM categories
+        WHERE user_id = ? AND household_id IS NULL AND kind = 'EXPENSE' AND LOWER(name) = 'household contribution'
+        LIMIT 1
+      `).get(userId);
+      if (!personalCat) {
+        personalCat = createCategory(userId, {
+          name: 'Household Contribution',
+          kind: 'EXPENSE',
+          monthlyCapMinor: null,
+          icon: 'users',
+          color: '#818cf8',
+        }, 'personal');
+      }
+
+      let hhCat = db.prepare(`
+        SELECT * FROM categories
+        WHERE household_id = ? AND kind = 'INCOME' AND is_archived = 0
+        ORDER BY sort_order ASC, usage_count DESC, created_at ASC
+        LIMIT 1
+      `).get(hh.id);
+      if (!hhCat) {
+        hhCat = createCategory(userId, {
+          name: 'Partner Contribution',
+          kind: 'INCOME',
+          monthlyCapMinor: null,
+          icon: 'briefcase',
+          color: '#22c55e',
+        }, 'household');
+      }
+
+      const cleanNote = String(note || '').trim();
+      const personalTransaction = recordTransaction(userId, {
+        type: 'EXPENSE',
+        amountMinor,
+        accountId: personalAccountId,
+        categoryId: personalCat.id,
+        occurredOn,
+        note: cleanNote || `Contribution to ${hh.name}`,
+      }, 'personal');
+
+      const householdTransaction = recordTransaction(userId, {
+        type: 'INCOME',
+        amountMinor,
+        accountId: householdAccountId,
+        categoryId: hhCat.id,
+        occurredOn,
+        note: cleanNote || 'Household Contribution',
+      }, 'household');
+
+      return { personalTransaction, householdTransaction };
+    });
+  }
+
   function recalculateAccountBalance(userId, accountId) {
     const row = db.prepare(`
       SELECT COALESCE(SUM(signed_amount_minor), 0) AS total_minor
       FROM ledger_entries
-      WHERE user_id = ? AND account_id = ? AND voided_at IS NULL
-    `).get(userId, accountId);
+      WHERE account_id = ? AND voided_at IS NULL
+    `).get(accountId);
 
     const totalMinor = Number(row?.total_minor ?? 0);
     db.prepare(`
       UPDATE accounts
       SET cached_balance_minor = ?
-      WHERE id = ? AND user_id = ?
-    `).run(totalMinor, accountId, userId);
+      WHERE id = ?
+    `).run(totalMinor, accountId);
 
     return totalMinor;
   }
 
-  function requireOwnedAccount(userId, accountId, label = 'Account') {
-    const acc = db.prepare(`SELECT * FROM accounts WHERE id = ? AND user_id = ?`).get(accountId, userId);
+  function requireOwnedAccount(userId, accountId, label = 'Account', scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
+    const acc = db.prepare(`SELECT * FROM accounts WHERE id = ? AND ${sf.sql}`).get(accountId, ...sf.params);
     if (!acc) {
       throw new Error(`${label} not found or access denied for tenant ${userId}`);
     }
     return acc;
   }
 
-  function requireOwnedCategory(userId, categoryId) {
-    const cat = db.prepare(`SELECT * FROM categories WHERE id = ? AND user_id = ?`).get(categoryId, userId);
+  function requireOwnedCategory(userId, categoryId, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
+    const cat = db.prepare(`SELECT * FROM categories WHERE id = ? AND ${sf.sql}`).get(categoryId, ...sf.params);
     if (!cat) {
       throw new Error(`Category not found or access denied for tenant ${userId}`);
     }
@@ -493,6 +851,7 @@ export function createLedgerDb(dbPath = ':memory:') {
       defaultAccountId: u.default_account_id ?? null,
       homeCurrencyCode: u.home_currency_code,
       budgetCycleStartDay: Number(u.budget_cycle_start_day),
+      budgetCycleFrequency: u.budget_cycle_frequency || 'MONTHLY',
       lastUsedAccountId: u.last_used_account_id,
       hasPin: Boolean(u.pin_hash),
       emailVerified: Boolean(u.email_verified_at),
@@ -507,6 +866,7 @@ export function createLedgerDb(dbPath = ':memory:') {
     defaultAccountId,
     homeCurrencyCode,
     budgetCycleStartDay,
+    budgetCycleFrequency,
   } = {}) {
     const user = getUser(userId);
     if (!user) throw new Error('User not found');
@@ -562,10 +922,18 @@ export function createLedgerDb(dbPath = ':memory:') {
       throw new RangeError('budgetCycleStartDay must be an integer between 1 and 28');
     }
 
+    let nextCycleFrequency = user.budgetCycleFrequency || 'MONTHLY';
+    if (budgetCycleFrequency !== undefined) {
+      if (typeof budgetCycleFrequency !== 'string' || !VALID_CYCLE_FREQUENCIES.has(budgetCycleFrequency)) {
+        throw new RangeError('budgetCycleFrequency must be MONTHLY or SEMI_MONTHLY');
+      }
+      nextCycleFrequency = budgetCycleFrequency;
+    }
+
     db.prepare(`
       UPDATE users
       SET display_name = ?, avatar_color = ?, theme = ?, default_account_id = ?,
-          home_currency_code = ?, budget_cycle_start_day = ?
+          home_currency_code = ?, budget_cycle_start_day = ?, budget_cycle_frequency = ?
       WHERE id = ?
     `).run(
       nextDisplayName,
@@ -574,6 +942,7 @@ export function createLedgerDb(dbPath = ':memory:') {
       nextDefaultAccountId,
       nextCurrency,
       nextStartDay,
+      nextCycleFrequency,
       userId
     );
     return getUser(userId);
@@ -836,11 +1205,12 @@ export function createLedgerDb(dbPath = ':memory:') {
     initialBalanceMinor = 0,
     includeInSafeToSpend,
     occurredOn = new Date().toISOString().slice(0, 10),
-  }) {
+  }, scope = 'personal') {
     if (!VALID_ACCOUNT_TYPES.has(type)) {
       throw new TypeError(`Invalid account type: ${type}`);
     }
     assertSignedIntegerMinor(initialBalanceMinor, 'initialBalanceMinor');
+    const resolved = resolveScope(userId, scope);
 
     const defaultSafeToSpend = includeInSafeToSpend !== undefined
       ? Boolean(includeInSafeToSpend)
@@ -849,14 +1219,16 @@ export function createLedgerDb(dbPath = ':memory:') {
     return runInTransaction(() => {
       const now = new Date().toISOString();
       db.prepare(`
-        INSERT INTO accounts (id, user_id, name, type, include_in_safe_to_spend, cached_balance_minor, created_at)
-        VALUES (?, ?, ?, ?, ?, 0, ?)
-      `).run(id, userId, name.trim(), type, defaultSafeToSpend ? 1 : 0, now);
+        INSERT INTO accounts (id, user_id, household_id, name, type, include_in_safe_to_spend, cached_balance_minor, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+      `).run(id, userId, resolved.householdId, name.trim(), type, defaultSafeToSpend ? 1 : 0, now);
 
-      // Set last_used_account_id if user doesn't have one yet
-      const user = getUser(userId);
-      if (user && !user.lastUsedAccountId) {
-        db.prepare(`UPDATE users SET last_used_account_id = ? WHERE id = ?`).run(id, userId);
+      // Set last_used_account_id if user doesn't have one yet (personal scope)
+      if (!resolved.householdId) {
+        const user = getUser(userId);
+        if (user && !user.lastUsedAccountId) {
+          db.prepare(`UPDATE users SET last_used_account_id = ? WHERE id = ?`).run(id, userId);
+        }
       }
 
       if (initialBalanceMinor !== 0) {
@@ -864,29 +1236,30 @@ export function createLedgerDb(dbPath = ':memory:') {
         const entryId = crypto.randomUUID();
         db.prepare(`
           INSERT INTO transactions (
-            id, user_id, type, amount_minor, account_id, transfer_destination_account_id,
+            id, user_id, household_id, type, amount_minor, account_id, transfer_destination_account_id,
             category_id, occurred_on, note, created_at, updated_at
-          ) VALUES (?, ?, 'ADJUSTMENT', ?, ?, NULL, NULL, ?, 'Opening Balance', ?, ?)
-        `).run(txId, userId, initialBalanceMinor, id, occurredOn, now, now);
+          ) VALUES (?, ?, ?, 'ADJUSTMENT', ?, ?, NULL, NULL, ?, 'Opening Balance', ?, ?)
+        `).run(txId, userId, resolved.householdId, initialBalanceMinor, id, occurredOn, now, now);
 
         db.prepare(`
           INSERT INTO ledger_entries (
-            id, user_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        `).run(entryId, userId, txId, id, initialBalanceMinor, occurredOn, now);
+            id, user_id, household_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(entryId, userId, resolved.householdId, txId, id, initialBalanceMinor, occurredOn, now);
 
         recalculateAccountBalance(userId, id);
       }
 
-      return getAccount(userId, id);
+      return getAccount(userId, id, scope);
     });
   }
 
-  function getAccount(userId, accountId) {
-    const row = requireOwnedAccount(userId, accountId);
+  function getAccount(userId, accountId, scope = 'personal') {
+    const row = requireOwnedAccount(userId, accountId, 'Account', scope);
     return {
       id: row.id,
       userId: row.user_id,
+      householdId: row.household_id ?? null,
       name: row.name,
       type: row.type,
       includeInSafeToSpend: Boolean(row.include_in_safe_to_spend),
@@ -896,13 +1269,16 @@ export function createLedgerDb(dbPath = ':memory:') {
     };
   }
 
-  function listAccounts(userId) {
+  function listAccounts(userId, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
     const rows = db.prepare(`
-      SELECT * FROM accounts WHERE user_id = ? AND is_archived = 0 ORDER BY created_at ASC
-    `).all(userId);
+      SELECT * FROM accounts WHERE ${sf.sql} AND is_archived = 0 ORDER BY created_at ASC
+    `).all(...sf.params);
     return rows.map((row) => ({
       id: row.id,
       userId: row.user_id,
+      householdId: row.household_id ?? null,
       name: row.name,
       type: row.type,
       includeInSafeToSpend: Boolean(row.include_in_safe_to_spend),
@@ -912,8 +1288,10 @@ export function createLedgerDb(dbPath = ':memory:') {
     }));
   }
 
-  function updateAccount(userId, accountId, { name, includeInSafeToSpend, isArchived } = {}) {
-    const acc = getAccount(userId, accountId);
+  function updateAccount(userId, accountId, { name, includeInSafeToSpend, isArchived } = {}, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
+    const acc = getAccount(userId, accountId, scope);
     const nextName = name !== undefined ? String(name).trim() : acc.name;
     if (!nextName) {
       throw new TypeError('Account name cannot be empty');
@@ -924,10 +1302,10 @@ export function createLedgerDb(dbPath = ':memory:') {
     db.prepare(`
       UPDATE accounts
       SET name = ?, include_in_safe_to_spend = ?, is_archived = ?
-      WHERE id = ? AND user_id = ?
-    `).run(nextName, nextSafe ? 1 : 0, nextArchived ? 1 : 0, accountId, userId);
+      WHERE id = ? AND ${sf.sql}
+    `).run(nextName, nextSafe ? 1 : 0, nextArchived ? 1 : 0, accountId, ...sf.params);
 
-    return getAccount(userId, accountId);
+    return getAccount(userId, accountId, scope);
   }
 
   function createCategory(userId, {
@@ -937,27 +1315,29 @@ export function createLedgerDb(dbPath = ':memory:') {
     monthlyCapMinor = null,
     icon = 'tag',
     color = '#6366f1',
-  }) {
+  }, scope = 'personal') {
     if (!VALID_CATEGORY_KINDS.has(kind)) {
       throw new TypeError(`Invalid category kind: ${kind}`);
     }
     if (monthlyCapMinor !== null && monthlyCapMinor !== undefined) {
       assertPositiveIntegerMinor(monthlyCapMinor, 'monthlyCapMinor');
     }
+    const resolved = resolveScope(userId, scope);
     const now = new Date().toISOString();
     db.prepare(`
-      INSERT INTO categories (id, user_id, name, kind, monthly_cap_minor, icon, color, usage_count, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-    `).run(id, userId, name.trim(), kind, monthlyCapMinor ?? null, icon, color, now);
+      INSERT INTO categories (id, user_id, household_id, name, kind, monthly_cap_minor, icon, color, usage_count, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    `).run(id, userId, resolved.householdId, name.trim(), kind, monthlyCapMinor ?? null, icon, color, now);
 
-    return getCategory(userId, id);
+    return getCategory(userId, id, scope);
   }
 
-  function getCategory(userId, categoryId) {
-    const row = requireOwnedCategory(userId, categoryId);
+  function getCategory(userId, categoryId, scope = 'personal') {
+    const row = requireOwnedCategory(userId, categoryId, scope);
     return {
       id: row.id,
       userId: row.user_id,
+      householdId: row.household_id ?? null,
       name: row.name,
       kind: row.kind,
       monthlyCapMinor: row.monthly_cap_minor !== null ? Number(row.monthly_cap_minor) : null,
@@ -970,19 +1350,23 @@ export function createLedgerDb(dbPath = ':memory:') {
     };
   }
 
-  function updateCategoryCap(userId, categoryId, monthlyCapMinor) {
-    requireOwnedCategory(userId, categoryId);
+  function updateCategoryCap(userId, categoryId, monthlyCapMinor, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
+    requireOwnedCategory(userId, categoryId, scope);
     if (monthlyCapMinor !== null) {
       assertPositiveIntegerMinor(monthlyCapMinor, 'monthlyCapMinor');
     }
     db.prepare(`
-      UPDATE categories SET monthly_cap_minor = ? WHERE id = ? AND user_id = ?
-    `).run(monthlyCapMinor, categoryId, userId);
-    return getCategory(userId, categoryId);
+      UPDATE categories SET monthly_cap_minor = ? WHERE id = ? AND ${sf.sql}
+    `).run(monthlyCapMinor, categoryId, ...sf.params);
+    return getCategory(userId, categoryId, scope);
   }
 
-  function updateCategory(userId, categoryId, { name, monthlyCapMinor, color, isArchived, sortOrder } = {}) {
-    const cat = getCategory(userId, categoryId);
+  function updateCategory(userId, categoryId, { name, monthlyCapMinor, color, isArchived, sortOrder } = {}, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
+    const cat = getCategory(userId, categoryId, scope);
     const nextName = name !== undefined ? String(name).trim() : cat.name;
     if (!nextName) {
       throw new TypeError('Category name cannot be empty');
@@ -1005,24 +1389,26 @@ export function createLedgerDb(dbPath = ':memory:') {
     const nextSortOrder = sortOrder !== undefined ? Number(sortOrder) : cat.sortOrder;
     const nextArchived = isArchived !== undefined ? (isArchived ? 1 : 0) : (cat.isArchived ? 1 : 0);
     db.prepare(`
-      UPDATE categories SET name = ?, monthly_cap_minor = ?, color = ?, sort_order = ?, is_archived = ? WHERE id = ? AND user_id = ?
-    `).run(nextName, nextCap, nextColor, nextSortOrder, nextArchived, categoryId, userId);
-    return getCategory(userId, categoryId);
+      UPDATE categories SET name = ?, monthly_cap_minor = ?, color = ?, sort_order = ?, is_archived = ? WHERE id = ? AND ${sf.sql}
+    `).run(nextName, nextCap, nextColor, nextSortOrder, nextArchived, categoryId, ...sf.params);
+    return getCategory(userId, categoryId, scope);
   }
 
-  function reorderCategories(userId, orderedIds) {
+  function reorderCategories(userId, orderedIds, scope = 'personal') {
     if (!Array.isArray(orderedIds) || orderedIds.length === 0) {
       throw new TypeError('orderedIds must be a non-empty array');
     }
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
     return runInTransaction(() => {
-      const stmt = db.prepare(`UPDATE categories SET sort_order = ? WHERE id = ? AND user_id = ?`);
+      const stmt = db.prepare(`UPDATE categories SET sort_order = ? WHERE id = ? AND ${sf.sql}`);
       orderedIds.forEach((id, idx) => {
-        requireOwnedCategory(userId, String(id));
-        stmt.run(idx + 1, String(id), userId);
+        requireOwnedCategory(userId, String(id), scope);
+        stmt.run(idx + 1, String(id), ...sf.params);
       });
       return db.prepare(`
-        SELECT * FROM categories WHERE user_id = ? AND is_archived = 0 ORDER BY sort_order ASC, usage_count DESC, name ASC
-      `).all(userId).map((row) => ({
+        SELECT * FROM categories WHERE ${sf.sql} AND is_archived = 0 ORDER BY sort_order ASC, usage_count DESC, name ASC
+      `).all(...sf.params).map((row) => ({
         id: row.id,
         name: row.name,
         sortOrder: Number(row.sort_order ?? 999999),
@@ -1040,7 +1426,7 @@ export function createLedgerDb(dbPath = ':memory:') {
     occurredOn = new Date().toISOString().slice(0, 10),
     note = '',
     recurringRuleId = null,
-  }) {
+  }, scope = 'personal') {
     if (!VALID_TX_TYPES.has(type)) {
       throw new TypeError(`Invalid transaction type: ${type}`);
     }
@@ -1054,8 +1440,10 @@ export function createLedgerDb(dbPath = ':memory:') {
       assertPositiveIntegerMinor(amountMinor, 'amountMinor');
     }
 
+    const resolved = resolveScope(userId, scope);
+
     return runInTransaction(() => {
-      requireOwnedAccount(userId, accountId, 'Source account');
+      requireOwnedAccount(userId, accountId, 'Source account', scope);
       const now = new Date().toISOString();
 
       if (type === 'TRANSFER') {
@@ -1068,12 +1456,12 @@ export function createLedgerDb(dbPath = ':memory:') {
         if (categoryId !== null && categoryId !== undefined) {
           throw new Error('TRANSFER must not carry a categoryId');
         }
-        requireOwnedAccount(userId, transferDestinationAccountId, 'Destination account');
+        requireOwnedAccount(userId, transferDestinationAccountId, 'Destination account', scope);
       } else if (type === 'EXPENSE' || type === 'REFUND') {
         if (!categoryId) {
           throw new Error(`${type} requires a categoryId`);
         }
-        const cat = requireOwnedCategory(userId, categoryId);
+        const cat = requireOwnedCategory(userId, categoryId, scope);
         if (cat.kind !== 'EXPENSE') {
           throw new Error(`${type} must use an EXPENSE category (got ${cat.kind})`);
         }
@@ -1081,7 +1469,7 @@ export function createLedgerDb(dbPath = ':memory:') {
         if (!categoryId) {
           throw new Error('INCOME requires a categoryId');
         }
-        const cat = requireOwnedCategory(userId, categoryId);
+        const cat = requireOwnedCategory(userId, categoryId, scope);
         if (cat.kind !== 'INCOME') {
           throw new Error(`INCOME must use an INCOME category (got ${cat.kind})`);
         }
@@ -1089,12 +1477,13 @@ export function createLedgerDb(dbPath = ':memory:') {
 
       db.prepare(`
         INSERT INTO transactions (
-          id, user_id, type, amount_minor, account_id, transfer_destination_account_id,
+          id, user_id, household_id, type, amount_minor, account_id, transfer_destination_account_id,
           category_id, occurred_on, note, recurring_rule_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         id,
         userId,
+        resolved.householdId,
         type,
         amountMinor,
         accountId,
@@ -1110,64 +1499,73 @@ export function createLedgerDb(dbPath = ':memory:') {
       // Write double-entry signed postings into ledger_entries
       if (type === 'EXPENSE') {
         db.prepare(`
-          INSERT INTO ledger_entries (id, user_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `).run(crypto.randomUUID(), userId, id, accountId, -amountMinor, occurredOn, now);
+          INSERT INTO ledger_entries (id, user_id, household_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(crypto.randomUUID(), userId, resolved.householdId, id, accountId, -amountMinor, occurredOn, now);
         recalculateAccountBalance(userId, accountId);
       } else if (type === 'REFUND' || type === 'INCOME') {
         db.prepare(`
-          INSERT INTO ledger_entries (id, user_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `).run(crypto.randomUUID(), userId, id, accountId, amountMinor, occurredOn, now);
+          INSERT INTO ledger_entries (id, user_id, household_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(crypto.randomUUID(), userId, resolved.householdId, id, accountId, amountMinor, occurredOn, now);
         recalculateAccountBalance(userId, accountId);
       } else if (type === 'ADJUSTMENT') {
         db.prepare(`
-          INSERT INTO ledger_entries (id, user_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `).run(crypto.randomUUID(), userId, id, accountId, amountMinor, occurredOn, now);
+          INSERT INTO ledger_entries (id, user_id, household_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(crypto.randomUUID(), userId, resolved.householdId, id, accountId, amountMinor, occurredOn, now);
         recalculateAccountBalance(userId, accountId);
       } else if (type === 'TRANSFER') {
         // Outflow from source account
         db.prepare(`
-          INSERT INTO ledger_entries (id, user_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `).run(crypto.randomUUID(), userId, id, accountId, -amountMinor, occurredOn, now);
+          INSERT INTO ledger_entries (id, user_id, household_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(crypto.randomUUID(), userId, resolved.householdId, id, accountId, -amountMinor, occurredOn, now);
         // Inflow to destination account
         db.prepare(`
-          INSERT INTO ledger_entries (id, user_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `).run(crypto.randomUUID(), userId, id, transferDestinationAccountId, amountMinor, occurredOn, now);
+          INSERT INTO ledger_entries (id, user_id, household_id, transaction_id, account_id, signed_amount_minor, occurred_on, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(crypto.randomUUID(), userId, resolved.householdId, id, transferDestinationAccountId, amountMinor, occurredOn, now);
 
         recalculateAccountBalance(userId, accountId);
         recalculateAccountBalance(userId, transferDestinationAccountId);
       }
 
-      // Smart defaults: update user's last_used_account_id & category usage_count
-      db.prepare(`UPDATE users SET last_used_account_id = ? WHERE id = ?`).run(accountId, userId);
+      // Smart defaults: update user's last_used_account_id (personal) & category usage_count
+      if (!resolved.householdId) {
+        db.prepare(`UPDATE users SET last_used_account_id = ? WHERE id = ?`).run(accountId, userId);
+      }
       if (categoryId) {
+        const sf = scopeFilter(resolved);
         db.prepare(`
-          UPDATE categories SET usage_count = usage_count + 1 WHERE id = ? AND user_id = ?
-        `).run(categoryId, userId);
+          UPDATE categories SET usage_count = usage_count + 1 WHERE id = ? AND ${sf.sql}
+        `).run(categoryId, ...sf.params);
       }
 
-      return getTransaction(userId, id);
+      return getTransaction(userId, id, scope);
     });
   }
 
-  function getTransaction(userId, transactionId) {
+  function getTransaction(userId, transactionId, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, 't');
     const row = db.prepare(`
       SELECT t.*,
              a.name AS account_name,
              da.name AS transfer_destination_account_name,
              c.name AS category_name,
              c.icon AS category_icon,
-             c.color AS category_color
+             c.color AS category_color,
+             u.display_name AS author_display_name,
+             u.email AS author_email,
+             u.avatar_color AS author_avatar_color
       FROM transactions t
       JOIN accounts a ON a.id = t.account_id
       LEFT JOIN accounts da ON da.id = t.transfer_destination_account_id
       LEFT JOIN categories c ON c.id = t.category_id
-      WHERE t.id = ? AND t.user_id = ?
-    `).get(transactionId, userId);
+      LEFT JOIN users u ON u.id = t.user_id
+      WHERE t.id = ? AND ${sf.sql}
+    `).get(transactionId, ...sf.params);
 
     if (!row) {
       throw new Error(`Transaction not found or access denied for tenant ${userId}`);
@@ -1175,6 +1573,10 @@ export function createLedgerDb(dbPath = ':memory:') {
     return {
       id: row.id,
       userId: row.user_id,
+      householdId: row.household_id ?? null,
+      authorDisplayName: row.author_display_name || null,
+      authorEmail: row.author_email || null,
+      authorAvatarColor: row.author_avatar_color || '#6366f1',
       type: row.type,
       amountMinor: Number(row.amount_minor),
       accountId: row.account_id,
@@ -1194,33 +1596,37 @@ export function createLedgerDb(dbPath = ':memory:') {
     };
   }
 
-  function voidTransaction(userId, transactionId) {
+  function voidTransaction(userId, transactionId, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
     return runInTransaction(() => {
-      const tx = getTransaction(userId, transactionId);
+      const tx = getTransaction(userId, transactionId, scope);
       if (tx.voidedAt) {
         return tx;
       }
       const now = new Date().toISOString();
       db.prepare(`
-        UPDATE transactions SET voided_at = ?, updated_at = ? WHERE id = ? AND user_id = ?
-      `).run(now, now, transactionId, userId);
+        UPDATE transactions SET voided_at = ?, updated_at = ? WHERE id = ? AND ${sf.sql}
+      `).run(now, now, transactionId, ...sf.params);
 
       db.prepare(`
-        UPDATE ledger_entries SET voided_at = ? WHERE transaction_id = ? AND user_id = ?
-      `).run(now, transactionId, userId);
+        UPDATE ledger_entries SET voided_at = ? WHERE transaction_id = ? AND ${sf.sql}
+      `).run(now, transactionId, ...sf.params);
 
       recalculateAccountBalance(userId, tx.accountId);
       if (tx.transferDestinationAccountId) {
         recalculateAccountBalance(userId, tx.transferDestinationAccountId);
       }
 
-      return getTransaction(userId, transactionId);
+      return getTransaction(userId, transactionId, scope);
     });
   }
 
-  function updateTransaction(userId, transactionId, { amountMinor, categoryId, occurredOn, note } = {}) {
+  function updateTransaction(userId, transactionId, { amountMinor, categoryId, occurredOn, note } = {}, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
     return runInTransaction(() => {
-      const tx = getTransaction(userId, transactionId);
+      const tx = getTransaction(userId, transactionId, scope);
       if (tx.voidedAt) {
         throw new Error('Cannot edit a voided transaction');
       }
@@ -1242,7 +1648,7 @@ export function createLedgerDb(dbPath = ':memory:') {
           if (!categoryId) {
             throw new Error(`${tx.type} requires a categoryId`);
           }
-          const cat = requireOwnedCategory(userId, categoryId);
+          const cat = requireOwnedCategory(userId, categoryId, scope);
           const expectedKind = tx.type === 'INCOME' ? 'INCOME' : 'EXPENSE';
           if (cat.kind !== expectedKind) {
             throw new Error(`${tx.type} must use a ${expectedKind} category (got ${cat.kind})`);
@@ -1258,42 +1664,42 @@ export function createLedgerDb(dbPath = ':memory:') {
       db.prepare(`
         UPDATE transactions
         SET amount_minor = ?, category_id = ?, occurred_on = ?, note = ?, updated_at = ?
-        WHERE id = ? AND user_id = ?
-      `).run(nextAmount, nextCategoryId, nextOccurredOn, nextNote, now, transactionId, userId);
+        WHERE id = ? AND ${sf.sql}
+      `).run(nextAmount, nextCategoryId, nextOccurredOn, nextNote, now, transactionId, ...sf.params);
 
       if (tx.type === 'EXPENSE') {
         db.prepare(`
           UPDATE ledger_entries SET signed_amount_minor = ?, occurred_on = ?
-          WHERE transaction_id = ? AND user_id = ? AND account_id = ? AND voided_at IS NULL
-        `).run(-nextAmount, nextOccurredOn, transactionId, userId, tx.accountId);
+          WHERE transaction_id = ? AND ${sf.sql} AND account_id = ? AND voided_at IS NULL
+        `).run(-nextAmount, nextOccurredOn, transactionId, ...sf.params, tx.accountId);
         recalculateAccountBalance(userId, tx.accountId);
       } else if (tx.type === 'REFUND' || tx.type === 'INCOME') {
         db.prepare(`
           UPDATE ledger_entries SET signed_amount_minor = ?, occurred_on = ?
-          WHERE transaction_id = ? AND user_id = ? AND account_id = ? AND voided_at IS NULL
-        `).run(nextAmount, nextOccurredOn, transactionId, userId, tx.accountId);
+          WHERE transaction_id = ? AND ${sf.sql} AND account_id = ? AND voided_at IS NULL
+        `).run(nextAmount, nextOccurredOn, transactionId, ...sf.params, tx.accountId);
         recalculateAccountBalance(userId, tx.accountId);
       } else if (tx.type === 'TRANSFER') {
         db.prepare(`
           UPDATE ledger_entries SET signed_amount_minor = ?, occurred_on = ?
-          WHERE transaction_id = ? AND user_id = ? AND account_id = ? AND voided_at IS NULL
-        `).run(-nextAmount, nextOccurredOn, transactionId, userId, tx.accountId);
+          WHERE transaction_id = ? AND ${sf.sql} AND account_id = ? AND voided_at IS NULL
+        `).run(-nextAmount, nextOccurredOn, transactionId, ...sf.params, tx.accountId);
         db.prepare(`
           UPDATE ledger_entries SET signed_amount_minor = ?, occurred_on = ?
-          WHERE transaction_id = ? AND user_id = ? AND account_id = ? AND voided_at IS NULL
-        `).run(nextAmount, nextOccurredOn, transactionId, userId, tx.transferDestinationAccountId);
+          WHERE transaction_id = ? AND ${sf.sql} AND account_id = ? AND voided_at IS NULL
+        `).run(nextAmount, nextOccurredOn, transactionId, ...sf.params, tx.transferDestinationAccountId);
         recalculateAccountBalance(userId, tx.accountId);
         recalculateAccountBalance(userId, tx.transferDestinationAccountId);
       }
 
-      return getTransaction(userId, transactionId);
+      return getTransaction(userId, transactionId, scope);
     });
   }
 
-  function reconcileAccountBalance(userId, accountId, actualBalanceMinor, occurredOn = new Date().toISOString().slice(0, 10), note = 'Balance Reconciliation') {
+  function reconcileAccountBalance(userId, accountId, actualBalanceMinor, occurredOn = new Date().toISOString().slice(0, 10), note = 'Balance Reconciliation', scope = 'personal') {
     assertSignedIntegerMinor(actualBalanceMinor, 'actualBalanceMinor');
     return runInTransaction(() => {
-      const acc = getAccount(userId, accountId);
+      const acc = getAccount(userId, accountId, scope);
       const deltaMinor = actualBalanceMinor - acc.cachedBalanceMinor;
       if (deltaMinor === 0) {
         return { adjusted: false, deltaMinor: 0, account: acc, transaction: null };
@@ -1304,23 +1710,25 @@ export function createLedgerDb(dbPath = ':memory:') {
         accountId,
         occurredOn,
         note,
-      });
+      }, scope);
       return {
         adjusted: true,
         deltaMinor,
-        account: getAccount(userId, accountId),
+        account: getAccount(userId, accountId, scope),
         transaction: tx,
       };
     });
   }
 
-  function verifyAccountIntegrity(userId, accountId) {
-    const acc = getAccount(userId, accountId);
+  function verifyAccountIntegrity(userId, accountId, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
+    const acc = getAccount(userId, accountId, scope);
     const row = db.prepare(`
       SELECT COALESCE(SUM(signed_amount_minor), 0) AS ledger_sum
       FROM ledger_entries
-      WHERE user_id = ? AND account_id = ? AND voided_at IS NULL
-    `).get(userId, accountId);
+      WHERE ${sf.sql} AND account_id = ? AND voided_at IS NULL
+    `).get(...sf.params, accountId);
 
     const ledgerSumMinor = Number(row?.ledger_sum ?? 0);
     return {
@@ -1337,9 +1745,23 @@ export function createLedgerDb(dbPath = ':memory:') {
     return d.toISOString().slice(0, 10);
   }
 
-  function getBudgetCycleWindow(referenceDateStr, budgetCycleStartDay = 1) {
+  function getBudgetCycleWindow(referenceDateStr, budgetCycleStartDay = 1, budgetCycleFrequency = 'MONTHLY') {
     const [y, m, d] = referenceDateStr.split('-').map(Number);
     const monthIdx = m - 1;
+    if (budgetCycleFrequency === 'SEMI_MONTHLY') {
+      if (d <= 15) {
+        return {
+          cycleStart: formatYmd(y, monthIdx, 1),
+          cycleEnd: formatYmd(y, monthIdx, 15),
+        };
+      }
+      const lastDay = new Date(Date.UTC(y, monthIdx + 1, 0)).getUTCDate();
+      return {
+        cycleStart: formatYmd(y, monthIdx, 16),
+        cycleEnd: formatYmd(y, monthIdx, lastDay),
+      };
+    }
+
     let startYear = y;
     let startMonthIdx = monthIdx;
 
@@ -1383,26 +1805,28 @@ export function createLedgerDb(dbPath = ':memory:') {
     categoryId = null,
     frequency = 'MONTHLY',
     nextDueDate,
-  }) {
+  }, scope = 'personal') {
     if (!VALID_FREQUENCIES.has(frequency)) {
       throw new TypeError(`Invalid frequency: ${frequency}`);
     }
     assertPositiveIntegerMinor(defaultAmountMinor, 'defaultAmountMinor');
-    requireOwnedAccount(userId, accountId, 'Account');
+    const resolved = resolveScope(userId, scope);
+    requireOwnedAccount(userId, accountId, 'Account', scope);
     if (type === 'TRANSFER') {
-      requireOwnedAccount(userId, transferDestinationAccountId, 'Destination account');
+      requireOwnedAccount(userId, transferDestinationAccountId, 'Destination account', scope);
     } else if (categoryId) {
-      requireOwnedCategory(userId, categoryId);
+      requireOwnedCategory(userId, categoryId, scope);
     }
     const now = new Date().toISOString();
     db.prepare(`
       INSERT INTO recurring_rules (
-        id, user_id, title, type, default_amount_minor, account_id,
+        id, user_id, household_id, title, type, default_amount_minor, account_id,
         transfer_destination_account_id, category_id, frequency, next_due_date, is_active, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
     `).run(
       id,
       userId,
+      resolved.householdId,
       title.trim(),
       type,
       defaultAmountMinor,
@@ -1414,17 +1838,19 @@ export function createLedgerDb(dbPath = ':memory:') {
       now
     );
 
-    return getRecurringRule(userId, id);
+    return getRecurringRule(userId, id, scope);
   }
 
-  function getRecurringRule(userId, ruleId) {
+  function getRecurringRule(userId, ruleId, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, 'r');
     const row = db.prepare(`
       SELECT r.*, a.name AS account_name, c.name AS category_name
       FROM recurring_rules r
       JOIN accounts a ON a.id = r.account_id
       LEFT JOIN categories c ON c.id = r.category_id
-      WHERE r.id = ? AND r.user_id = ?
-    `).get(ruleId, userId);
+      WHERE r.id = ? AND ${sf.sql}
+    `).get(ruleId, ...sf.params);
 
     if (!row) {
       throw new Error(`Recurring rule not found or access denied for tenant ${userId}`);
@@ -1432,6 +1858,7 @@ export function createLedgerDb(dbPath = ':memory:') {
     return {
       id: row.id,
       userId: row.user_id,
+      householdId: row.household_id ?? null,
       title: row.title,
       type: row.type,
       defaultAmountMinor: Number(row.default_amount_minor),
@@ -1446,9 +1873,11 @@ export function createLedgerDb(dbPath = ':memory:') {
     };
   }
 
-  function postRecurringRule(userId, ruleId, overrides = {}) {
+  function postRecurringRule(userId, ruleId, overrides = {}, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
     return runInTransaction(() => {
-      const rule = getRecurringRule(userId, ruleId);
+      const rule = getRecurringRule(userId, ruleId, scope);
       const amountMinor = overrides.amountMinor !== undefined ? overrides.amountMinor : rule.defaultAmountMinor;
       const occurredOn = overrides.occurredOn || rule.nextDueDate;
       const note = overrides.note !== undefined ? overrides.note : `${rule.title} (1-Tap Recurring)`;
@@ -1462,27 +1891,29 @@ export function createLedgerDb(dbPath = ':memory:') {
         occurredOn,
         note,
         recurringRuleId: rule.id,
-      });
+      }, scope);
 
       const updatedNextDue = advanceDueDate(rule.nextDueDate, rule.frequency);
       db.prepare(`
-        UPDATE recurring_rules SET next_due_date = ? WHERE id = ? AND user_id = ?
-      `).run(updatedNextDue, rule.id, userId);
+        UPDATE recurring_rules SET next_due_date = ? WHERE id = ? AND ${sf.sql}
+      `).run(updatedNextDue, rule.id, ...sf.params);
 
       return {
         transaction: tx,
-        rule: getRecurringRule(userId, rule.id),
+        rule: getRecurringRule(userId, rule.id, scope),
       };
     });
   }
 
-  function skipRecurringRuleCycle(userId, ruleId) {
-    const rule = getRecurringRule(userId, ruleId);
+  function skipRecurringRuleCycle(userId, ruleId, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
+    const rule = getRecurringRule(userId, ruleId, scope);
     const updatedNextDue = advanceDueDate(rule.nextDueDate, rule.frequency);
     db.prepare(`
-      UPDATE recurring_rules SET next_due_date = ? WHERE id = ? AND user_id = ?
-    `).run(updatedNextDue, rule.id, userId);
-    return getRecurringRule(userId, rule.id);
+      UPDATE recurring_rules SET next_due_date = ? WHERE id = ? AND ${sf.sql}
+    `).run(updatedNextDue, rule.id, ...sf.params);
+    return getRecurringRule(userId, rule.id, scope);
   }
 
   function updateRecurringRule(userId, ruleId, {
@@ -1492,8 +1923,10 @@ export function createLedgerDb(dbPath = ':memory:') {
     categoryId,
     nextDueDate,
     isActive,
-  } = {}) {
-    const rule = getRecurringRule(userId, ruleId);
+  } = {}, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
+    const rule = getRecurringRule(userId, ruleId, scope);
     const nextTitle = title !== undefined ? String(title).trim() : rule.title;
     if (!nextTitle) {
       throw new TypeError('Recurring rule title cannot be empty');
@@ -1502,11 +1935,11 @@ export function createLedgerDb(dbPath = ':memory:') {
     assertPositiveIntegerMinor(nextAmount, 'defaultAmountMinor');
 
     const nextAccountId = accountId !== undefined ? accountId : rule.accountId;
-    requireOwnedAccount(userId, nextAccountId, 'Account');
+    requireOwnedAccount(userId, nextAccountId, 'Account', scope);
 
     const nextCategoryId = categoryId !== undefined ? categoryId : rule.categoryId;
     if (nextCategoryId) {
-      requireOwnedCategory(userId, nextCategoryId);
+      requireOwnedCategory(userId, nextCategoryId, scope);
     }
 
     const nextDue = nextDueDate !== undefined ? String(nextDueDate) : rule.nextDueDate;
@@ -1515,18 +1948,30 @@ export function createLedgerDb(dbPath = ':memory:') {
     db.prepare(`
       UPDATE recurring_rules
       SET title = ?, default_amount_minor = ?, account_id = ?, category_id = ?, next_due_date = ?, is_active = ?
-      WHERE id = ? AND user_id = ?
-    `).run(nextTitle, nextAmount, nextAccountId, nextCategoryId, nextDue, nextActive ? 1 : 0, ruleId, userId);
+      WHERE id = ? AND ${sf.sql}
+    `).run(nextTitle, nextAmount, nextAccountId, nextCategoryId, nextDue, nextActive ? 1 : 0, ruleId, ...sf.params);
 
-    return getRecurringRule(userId, ruleId);
+    return getRecurringRule(userId, ruleId, scope);
   }
 
-  function getCycleDashboard(userId, referenceDateStr = new Date().toISOString().slice(0, 10)) {
+  function getCycleDashboard(userId, referenceDateStr = new Date().toISOString().slice(0, 10), scope = 'personal') {
     const user = getUser(userId);
     if (!user) throw new Error('User not found');
+    const resolved = resolveScope(userId, scope);
+    const household = resolved.household || getUserHousehold(userId);
+    const sf = scopeFilter(resolved);
+    const sfTx = scopeFilter(resolved, 't');
+    const sfRule = scopeFilter(resolved, 'r');
 
-    const { cycleStart, cycleEnd } = getBudgetCycleWindow(referenceDateStr, user.budgetCycleStartDay);
-    const accounts = listAccounts(userId);
+    const cycleStartDay = resolved.household ? resolved.household.budgetCycleStartDay : user.budgetCycleStartDay;
+    const cycleFrequency = resolved.household ? resolved.household.budgetCycleFrequency : user.budgetCycleFrequency;
+
+    const { cycleStart, cycleEnd } = getBudgetCycleWindow(
+      referenceDateStr,
+      cycleStartDay,
+      cycleFrequency
+    );
+    const accounts = listAccounts(userId, scope);
 
     let safeLiquidAssetsMinor = 0;
     let netLiquidityMinor = 0;
@@ -1547,13 +1992,13 @@ export function createLedgerDb(dbPath = ':memory:') {
     const periodRows = db.prepare(`
       SELECT type, category_id, COALESCE(SUM(amount_minor), 0) AS sum_minor
       FROM transactions
-      WHERE user_id = ?
+      WHERE ${sf.sql}
         AND voided_at IS NULL
         AND occurred_on >= ?
         AND occurred_on <= ?
         AND type IN ('INCOME', 'EXPENSE', 'REFUND')
       GROUP BY type, category_id
-    `).all(userId, cycleStart, cycleEnd);
+    `).all(...sf.params, cycleStart, cycleEnd);
 
     let totalIncomeMinor = 0;
     let totalSpentMinor = 0;
@@ -1577,19 +2022,20 @@ export function createLedgerDb(dbPath = ':memory:') {
     const prevRefDt = new Date(Date.UTC(csY, csM - 1, csD - 1));
     const { cycleStart: prevCycleStart, cycleEnd: prevCycleEnd } = getBudgetCycleWindow(
       prevRefDt.toISOString().slice(0, 10),
-      user.budgetCycleStartDay
+      cycleStartDay,
+      cycleFrequency
     );
 
     const prevPeriodRows = db.prepare(`
       SELECT type, category_id, COALESCE(SUM(amount_minor), 0) AS sum_minor
       FROM transactions
-      WHERE user_id = ?
+      WHERE ${sf.sql}
         AND voided_at IS NULL
         AND occurred_on >= ?
         AND occurred_on <= ?
         AND type IN ('INCOME', 'EXPENSE', 'REFUND')
       GROUP BY type, category_id
-    `).all(userId, prevCycleStart, prevCycleEnd);
+    `).all(...sf.params, prevCycleStart, prevCycleEnd);
 
     let previousTotalIncomeMinor = 0;
     let previousTotalSpentMinor = 0;
@@ -1610,15 +2056,15 @@ export function createLedgerDb(dbPath = ':memory:') {
 
     const rawCategories = db.prepare(`
       SELECT * FROM categories
-      WHERE user_id = ? AND is_archived = 0
+      WHERE ${sf.sql} AND is_archived = 0
       ORDER BY sort_order ASC, usage_count DESC, name ASC
-    `).all(userId);
+    `).all(...sf.params);
 
     const archivedCategories = db.prepare(`
       SELECT * FROM categories
-      WHERE user_id = ? AND is_archived = 1
+      WHERE ${sf.sql} AND is_archived = 1
       ORDER BY name ASC
-    `).all(userId).map((c) => ({
+    `).all(...sf.params).map((c) => ({
       id: c.id,
       name: c.name,
       kind: c.kind,
@@ -1660,9 +2106,9 @@ export function createLedgerDb(dbPath = ':memory:') {
       FROM recurring_rules r
       JOIN accounts a ON a.id = r.account_id
       LEFT JOIN categories c ON c.id = r.category_id
-      WHERE r.user_id = ? AND r.is_active = 1
+      WHERE ${sfRule.sql} AND r.is_active = 1
       ORDER BY r.next_due_date ASC
-    `).all(userId);
+    `).all(...sfRule.params);
 
     let unpaidRecurringMinor = 0;
     const dueRecurringRules = recurringRows.map((r) => {
@@ -1695,18 +2141,27 @@ export function createLedgerDb(dbPath = ':memory:') {
              da.name AS transfer_destination_account_name,
              c.name AS category_name,
              c.icon AS category_icon,
-             c.color AS category_color
+             c.color AS category_color,
+             u.display_name AS author_display_name,
+             u.email AS author_email,
+             u.avatar_color AS author_avatar_color
       FROM transactions t
       JOIN accounts a ON a.id = t.account_id
       LEFT JOIN accounts da ON da.id = t.transfer_destination_account_id
       LEFT JOIN categories c ON c.id = t.category_id
-      WHERE t.user_id = ?
+      LEFT JOIN users u ON u.id = t.user_id
+      WHERE ${sfTx.sql}
       ORDER BY t.occurred_on DESC, t.created_at DESC
       LIMIT 100
-    `).all(userId);
+    `).all(...sfTx.params);
 
     const recentTransactions = txRows.map((row) => ({
       id: row.id,
+      userId: row.user_id,
+      householdId: row.household_id ?? null,
+      authorDisplayName: row.author_display_name || null,
+      authorEmail: row.author_email || null,
+      authorAvatarColor: row.author_avatar_color || '#6366f1',
       type: row.type,
       amountMinor: Number(row.amount_minor),
       accountId: row.account_id,
@@ -1724,11 +2179,13 @@ export function createLedgerDb(dbPath = ':memory:') {
 
     // Smart defaults for the <5s mobile quick entry keypad
     const expenseCategories = categories.filter((c) => c.kind === 'EXPENSE');
-    const smartDefaultAccountId = user.lastUsedAccountId || (accounts[0]?.id ?? null);
+    const smartDefaultAccountId = (!resolved.householdId && user.lastUsedAccountId) || (accounts[0]?.id ?? null);
     const smartDefaultCategoryId = expenseCategories[0]?.id ?? null;
 
     return {
-      user,
+      scope: resolved.scope,
+      household,
+      user: { ...user, household },
       cycleStart,
       cycleEnd,
       prevCycleStart,
@@ -1756,11 +2213,13 @@ export function createLedgerDb(dbPath = ':memory:') {
     };
   }
 
-  function listTransactions(userId, { limit = 30, offset = 0, type = 'ALL', search = '' } = {}) {
+  function listTransactions(userId, { limit = 30, offset = 0, type = 'ALL', search = '', scope = 'personal' } = {}) {
     const safeLimit = Math.max(1, Math.min(100, Number(limit) || 30));
     const safeOffset = Math.max(0, Number(offset) || 0);
-    const whereClauses = ['t.user_id = ?'];
-    const params = [userId];
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, 't');
+    const whereClauses = [sf.sql];
+    const params = [...sf.params];
 
     if (type === 'EXPENSE') {
       whereClauses.push(`t.type IN ('EXPENSE', 'REFUND')`);
@@ -1800,11 +2259,15 @@ export function createLedgerDb(dbPath = ':memory:') {
              da.name AS transfer_destination_account_name,
              c.name AS category_name,
              c.icon AS category_icon,
-             c.color AS category_color
+             c.color AS category_color,
+             u.display_name AS author_display_name,
+             u.email AS author_email,
+             u.avatar_color AS author_avatar_color
       FROM transactions t
       JOIN accounts a ON a.id = t.account_id
       LEFT JOIN accounts da ON da.id = t.transfer_destination_account_id
       LEFT JOIN categories c ON c.id = t.category_id
+      LEFT JOIN users u ON u.id = t.user_id
       WHERE ${whereSql}
       ORDER BY t.occurred_on DESC, t.created_at DESC
       LIMIT ? OFFSET ?
@@ -1812,6 +2275,11 @@ export function createLedgerDb(dbPath = ':memory:') {
 
     const items = rows.map((row) => ({
       id: row.id,
+      userId: row.user_id,
+      householdId: row.household_id ?? null,
+      authorDisplayName: row.author_display_name || null,
+      authorEmail: row.author_email || null,
+      authorAvatarColor: row.author_avatar_color || '#6366f1',
       type: row.type,
       amountMinor: Number(row.amount_minor),
       accountId: row.account_id,
@@ -1845,7 +2313,9 @@ export function createLedgerDb(dbPath = ':memory:') {
     return str;
   }
 
-  function exportLedgerCsv(userId) {
+  function exportLedgerCsv(userId, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, 'le');
     const rows = db.prepare(`
       SELECT le.id AS entry_id,
              le.transaction_id,
@@ -1859,9 +2329,9 @@ export function createLedgerDb(dbPath = ':memory:') {
       JOIN transactions t ON t.id = le.transaction_id
       JOIN accounts a ON a.id = le.account_id
       LEFT JOIN categories c ON c.id = t.category_id
-      WHERE le.user_id = ? AND le.voided_at IS NULL
+      WHERE ${sf.sql} AND le.voided_at IS NULL
       ORDER BY le.occurred_on ASC, le.created_at ASC
-    `).all(userId);
+    `).all(...sf.params);
 
     const header = 'entry_id,transaction_id,occurred_on,type,account_name,category_name,signed_amount_minor,formatted_amount,note';
     const lines = [header];
@@ -1895,6 +2365,14 @@ export function createLedgerDb(dbPath = ':memory:') {
     renewSessionIfNeeded,
     deleteSessionByToken,
     getUser,
+    getUserHousehold,
+    listHouseholdMemberIds,
+    createHousehold,
+    updateHouseholdSettings,
+    createHouseholdInvite,
+    joinHouseholdByCode,
+    leaveHousehold,
+    contributeToHousehold,
     updateUserProfile,
     updateUserSettings,
     changePassword,

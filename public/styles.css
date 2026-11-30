@@ -1571,6 +1571,60 @@ button:disabled {
   max-width: 400px;
 }
 
+@media (min-width: 680px) {
+  .modal-sheet-wide {
+    max-width: 680px;
+    padding: 1.35rem 1.5rem;
+  }
+}
+
+.qe-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.75rem;
+}
+
+@media (min-width: 680px) {
+  .qe-grid {
+    grid-template-columns: 1.05fr 0.95fr;
+    gap: 1.15rem;
+    align-items: start;
+  }
+}
+
+.qe-col-left,
+.qe-col-right {
+  min-width: 0;
+}
+
+.transfer-sub-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.3rem;
+  background: var(--bg-root);
+  border: 1px solid rgba(99, 102, 241, 0.25);
+  padding: 0.24rem;
+  border-radius: 0.75rem;
+  margin-bottom: 0.85rem;
+}
+
+.sub-tab-btn {
+  min-height: 34px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-secondary);
+  border-radius: 0.55rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sub-tab-btn.active {
+  background: rgba(99, 102, 241, 0.2);
+  border-color: rgba(129, 140, 248, 0.45);
+  color: var(--text-primary);
+}
+
 .modal-header {
   display: flex;
   justify-content: space-between;
@@ -1645,13 +1699,13 @@ button:disabled {
 
 .chip-strip {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.4rem;
-  overflow-x: auto;
-  padding-bottom: 0.2rem;
-  touch-action: pan-x;
-  scrollbar-width: none;
+  max-height: 136px;
+  overflow-y: auto;
+  align-content: flex-start;
+  padding-bottom: 0.15rem;
 }
-.chip-strip::-webkit-scrollbar { display: none; }
 
 .chip {
   flex: 0 0 auto;
@@ -3498,4 +3552,150 @@ select.account-row-input {
   .ob-bar-fill {
     transition: none;
   }
+}
+
+/* Personal / Household Scope Switcher */
+.scope-bar {
+  max-width: 820px;
+  margin: 0 auto;
+  padding: 0 1rem 0.5rem;
+}
+
+.scope-pill-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.22rem;
+  border-radius: 0.75rem;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.scope-pill {
+  padding: 0.42rem 0.9rem;
+  border-radius: 0.55rem;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.scope-pill.active {
+  background: var(--accent-primary);
+  color: #fff;
+}
+
+/* Household Attribution Badge in Activity */
+.tx-author-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  background: rgba(99, 102, 241, 0.14);
+  color: var(--text-primary);
+  vertical-align: middle;
+}
+
+.tx-author-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+/* Profile Household Panel */
+.account-panel-row-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.65rem;
+}
+
+.household-inline-form {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.household-inline-form .input-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.household-code-input {
+  text-transform: uppercase;
+  letter-spacing: 0.15em;
+  font-weight: 700;
+}
+
+.household-code-badge-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.household-code-badge {
+  padding: 0.4rem 0.75rem;
+  border-radius: 0.6rem;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.95rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  color: var(--text-primary);
+}
+
+.household-members-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.household-member-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.5rem 0.65rem;
+  border-radius: 0.7rem;
+  background: var(--bg-elevated);
+}
+
+.household-member-info {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-width: 0;
+}
+
+.household-member-name {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.household-member-role {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.btn-danger {
+  background: rgba(244, 63, 94, 0.15);
+  color: var(--text-rose);
+  border: 1px solid rgba(244, 63, 94, 0.35);
+  border-radius: 0.65rem;
+  font-weight: 600;
+  cursor: pointer;
 }

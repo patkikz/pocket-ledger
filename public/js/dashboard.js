@@ -1,4 +1,4 @@
-import { state, formatMoney, showToast, apiFetch, handleActionError, getTodayIsoDate } from './state.js';
+import { state, formatMoney, showToast, apiFetch, handleActionError, getTodayIsoDate, withScope } from './state.js';
 import { renderProfile } from './profile.js';
 import { maybeShowOnboarding } from './onboarding.js';
 
@@ -27,6 +27,7 @@ export function updateKeypadReadout() {
     REFUND: 'Save Refund',
     INCOME: 'Save Income',
     TRANSFER: 'Save Transfer',
+    CONTRIBUTE: 'Contribute to Household',
   };
   const amountLabel = state.digitsMinor > 0 ? ` (${formatMoney(state.digitsMinor)})` : '';
   document.getElementById('submitTxBtn').querySelector('span').textContent = `${labels[state.txType]}${amountLabel}`;
@@ -64,6 +65,10 @@ export function renderTxItems(transactions, containerEl, { showUndo = false, gro
           ? `${t.accountName} → ${t.transferDestinationAccountName}`
           : `${t.accountName}${t.categoryName ? ` • ${t.categoryName}` : ''}`;
       const subText = groupByDate ? accountInfo : `${t.occurredOn} • ${accountInfo}`;
+      const authorLabel = t.authorDisplayName || (t.authorEmail ? t.authorEmail.split('@')[0] : '');
+      const authorBadge = state.activeScope === 'household' && authorLabel
+        ? ` <span class="tx-author-badge"><span class="tx-author-dot" style="background:${t.authorAvatarColor || '#6366f1'};"></span>${authorLabel}</span>`
+        : '';
       const actionsHtml = showUndo
         ? `<div class="tx-actions">
             ${!isVoid && t.type !== 'ADJUSTMENT' ? `<button type="button" class="btn-undo-sm" data-edit-tx="${t.id}">Edit</button>` : ''}
@@ -76,7 +81,7 @@ export function renderTxItems(transactions, containerEl, { showUndo = false, gro
           <span class="tx-dot" style="background:${dotColor};" aria-hidden="true"></span>
           <div style="min-width:0;">
             <div class="tx-title">${title}</div>
-            <div class="tx-sub">${subText}</div>
+            <div class="tx-sub">${subText}${authorBadge}</div>
           </div>
         </div>
         <div class="tx-right">
@@ -116,17 +121,38 @@ function formatCycleRange(startIso, endIso) {
   return `${sMonth} ${sd}, ${sy} – ${eMonth} ${ed}, ${ey}`;
 }
 
+export function renderScopeSwitcher(user) {
+  const scopeBar = document.getElementById('scopeBar');
+  if (!scopeBar) return;
+  const hh = user?.household || null;
+  if (!hh) {
+    scopeBar.classList.add('hidden');
+    state.activeScope = 'personal';
+    return;
+  }
+  scopeBar.classList.remove('hidden');
+  const hhBtn = document.getElementById('scopeHouseholdBtn');
+  if (hhBtn) hhBtn.textContent = hh.name || 'Household';
+  document.querySelectorAll('.scope-pill').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.scope === state.activeScope);
+  });
+}
+
 export function renderAll() {
   const d = state.dashboard;
   if (!d) return;
 
+  renderScopeSwitcher(d.user);
   document.getElementById('cycleWindowLabel').textContent = formatCycleRange(d.cycleStart, d.cycleEnd);
   const today = getTodayIsoDate();
   const isCurrentCycle = today >= d.cycleStart && today <= d.cycleEnd;
   document.getElementById('cycleCurrentDot')?.classList.toggle('hidden', !isCurrentCycle);
   document.getElementById('cycleTodayTag')?.classList.toggle('hidden', isCurrentCycle);
   renderProfile(d.user, d.accounts);
-  document.getElementById('csvExportLink').href = '/api/export.csv';
+  const exportHref = withScope('/api/export.csv');
+  document.getElementById('csvExportLink').href = exportHref;
+  const profileExport = document.getElementById('profileCsvExportLink');
+  if (profileExport) profileExport.href = exportHref;
 
   document.getElementById('emptyAccountCallout').classList.toggle('hidden', d.accounts.length > 0);
   maybeShowOnboarding(d.user, d.accounts);
@@ -335,10 +361,36 @@ export function renderAll() {
       .join('');
   }
 
+  const transferSubRow = document.getElementById('transferSubRow');
+  const isTransferMode = state.txType === 'TRANSFER' || state.txType === 'CONTRIBUTE';
+  if (transferSubRow) {
+    transferSubRow.classList.toggle('hidden', !isTransferMode || !d.user?.household);
+    transferSubRow.querySelectorAll('.sub-tab-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.transferSub === state.txType);
+    });
+  }
+  const sourceLabel = document.getElementById('sourceAccountLabel');
+  const destLabel = document.getElementById('destinationAccountLabel');
+
+  const sourceAccounts = state.txType === 'CONTRIBUTE'
+    ? (state.personalAccounts || (state.activeScope === 'personal' ? d.accounts : []))
+    : d.accounts;
+
+  if (sourceLabel) {
+    sourceLabel.textContent = state.txType === 'CONTRIBUTE'
+      ? 'From Personal Account'
+      : state.txType === 'TRANSFER'
+        ? 'From Account'
+        : 'Account';
+  }
+  if (destLabel) {
+    destLabel.textContent = state.txType === 'CONTRIBUTE' ? 'To Household Account' : 'To Account';
+  }
+
   document.getElementById('sourceAccountStrip').innerHTML =
-    d.accounts.length === 0
+    sourceAccounts.length === 0
       ? `<span class="tx-sub">Add an account first</span>`
-      : d.accounts
+      : sourceAccounts
           .map((a) => {
             const sel = a.id === state.selectedAccountId ? 'selected' : '';
             return `<button type="button" class="chip ${sel}" data-source-acc="${a.id}">${a.name}</button>`;
@@ -347,16 +399,21 @@ export function renderAll() {
 
   const categorySection = document.getElementById('categorySection');
   const destSection = document.getElementById('destinationAccountSection');
-  if (state.txType === 'TRANSFER') {
+  if (state.txType === 'TRANSFER' || state.txType === 'CONTRIBUTE') {
     categorySection.style.display = 'none';
     destSection.style.display = 'block';
-    document.getElementById('destinationAccountStrip').innerHTML = d.accounts
-      .filter((a) => a.id !== state.selectedAccountId)
-      .map((a) => {
-        const sel = a.id === state.selectedDestinationAccountId ? 'selected' : '';
-        return `<button type="button" class="chip ${sel}" data-dest-acc="${a.id}">${a.name}</button>`;
-      })
-      .join('');
+    const destAccounts = state.txType === 'CONTRIBUTE'
+      ? (state.householdAccounts || (state.activeScope === 'household' ? d.accounts : []))
+      : d.accounts.filter((a) => a.id !== state.selectedAccountId);
+    document.getElementById('destinationAccountStrip').innerHTML =
+      destAccounts.length === 0
+        ? `<span class="tx-sub">${state.txType === 'CONTRIBUTE' ? 'Add a Household account first' : 'Add another account'}</span>`
+        : destAccounts
+            .map((a) => {
+              const sel = a.id === state.selectedDestinationAccountId ? 'selected' : '';
+              return `<button type="button" class="chip ${sel}" data-dest-acc="${a.id}">${a.name}</button>`;
+            })
+            .join('');
   } else {
     categorySection.style.display = 'block';
     destSection.style.display = 'none';
@@ -389,7 +446,9 @@ export async function fetchDashboard() {
   }
   state.dashboard = data;
   state.user = data.user;
-  state.currencyCode = data.user.homeCurrencyCode;
+  state.currencyCode = (data.scope === 'household' && data.household?.currencyCode)
+    ? data.household.currencyCode
+    : data.user.homeCurrencyCode;
 
   const activeAccountIds = new Set(data.accounts.filter((a) => !a.isArchived).map((a) => a.id));
   const accountIds = new Set(data.accounts.map((a) => a.id));
@@ -473,7 +532,7 @@ function setOverviewCycleLoading(loading) {
   }
 }
 
-async function loadCycleWithSkeleton() {
+export async function loadCycleWithSkeleton() {
   setOverviewCycleLoading(true);
   try {
     await fetchDashboard();
@@ -485,9 +544,39 @@ async function loadCycleWithSkeleton() {
   }
 }
 
-export function shiftReferenceMonth(deltaMonths) {
+export function shiftReferenceMonth(deltaSteps) {
   const [y, m, d] = state.referenceDate.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1 + deltaMonths, Math.min(d, 28)));
+  const freq = state.activeScope === 'household'
+    ? (state.dashboard?.household?.budgetCycleFrequency || 'MONTHLY')
+    : (state.user?.budgetCycleFrequency || 'MONTHLY');
+  let dt;
+  if (freq === 'SEMI_MONTHLY') {
+    let year = y;
+    let monthIdx = m - 1;
+    let isSecondHalf = d >= 16;
+    const steps = Math.abs(deltaSteps);
+    const dir = deltaSteps >= 0 ? 1 : -1;
+    for (let i = 0; i < steps; i += 1) {
+      if (dir > 0) {
+        if (!isSecondHalf) {
+          isSecondHalf = true;
+        } else {
+          isSecondHalf = false;
+          monthIdx += 1;
+        }
+      } else {
+        if (isSecondHalf) {
+          isSecondHalf = false;
+        } else {
+          isSecondHalf = true;
+          monthIdx -= 1;
+        }
+      }
+    }
+    dt = new Date(Date.UTC(year, monthIdx, isSecondHalf ? 16 : 1));
+  } else {
+    dt = new Date(Date.UTC(y, m - 1 + deltaSteps, Math.min(d, 28)));
+  }
   state.referenceDate = dt.toISOString().slice(0, 10);
   document.getElementById('txDateInput').value = state.referenceDate;
   loadCycleWithSkeleton();

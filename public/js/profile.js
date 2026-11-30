@@ -68,6 +68,10 @@ export function renderProfile(user, accounts = []) {
   applyTheme(activeTheme);
 
   document.getElementById('currencySelect').value = user.homeCurrencyCode || 'USD';
+  const freq = user.budgetCycleFrequency || 'MONTHLY';
+  const freqSelect = document.getElementById('cycleFrequencySelect');
+  if (freqSelect) freqSelect.value = freq;
+  document.getElementById('cycleStartDayRow')?.classList.toggle('hidden', freq === 'SEMI_MONTHLY');
   document.getElementById('cycleStartDaySelect').value = String(user.budgetCycleStartDay || 1);
 
   const defaultAccountSelect = document.getElementById('defaultAccountSelect');
@@ -99,6 +103,50 @@ export function renderProfile(user, accounts = []) {
   if (savePinBtn) {
     savePinBtn.textContent = user.hasPin ? 'Update PIN' : 'Set PIN';
   }
+
+  renderHouseholdPanel(user);
+}
+
+function renderHouseholdPanel(user) {
+  const emptyState = document.getElementById('householdEmptyState');
+  const activeState = document.getElementById('householdActiveState');
+  if (!emptyState || !activeState) return;
+
+  const hh = user?.household || null;
+  emptyState.classList.toggle('hidden', Boolean(hh));
+  activeState.classList.toggle('hidden', !hh);
+  if (!hh) {
+    document.getElementById('householdInviteCodeRow')?.classList.add('hidden');
+    return;
+  }
+
+  document.getElementById('householdActiveName').textContent = hh.name || 'Our Household';
+  const count = hh.members?.length || 1;
+  document.getElementById('householdMemberCount').textContent = `${count} ${count === 1 ? 'member' : 'members'}`;
+
+  const membersList = document.getElementById('householdMembersList');
+  if (membersList) {
+    membersList.innerHTML = (hh.members || [])
+      .map((m) => {
+        const initials = getUserInitials({ displayName: m.displayName, email: m.email });
+        const label = m.displayName || m.email;
+        return `<div class="household-member-item">
+          <div class="household-member-info">
+            <span class="profile-avatar-sm" style="background:${m.avatarColor || '#6366f1'};">${initials}</span>
+            <span class="household-member-name">${label}</span>
+          </div>
+          <span class="household-member-role">${m.role}</span>
+        </div>`;
+      })
+      .join('');
+  }
+
+  const hhFreq = hh.budgetCycleFrequency || 'MONTHLY';
+  const hhFreqSelect = document.getElementById('hhCycleFrequencySelect');
+  if (hhFreqSelect) hhFreqSelect.value = hhFreq;
+  document.getElementById('hhCycleStartDayRow')?.classList.toggle('hidden', hhFreq === 'SEMI_MONTHLY');
+  const hhDaySelect = document.getElementById('hhCycleStartDaySelect');
+  if (hhDaySelect) hhDaySelect.value = String(hh.budgetCycleStartDay || 1);
 }
 
 async function patchProfile(patch, successMessage) {
@@ -207,6 +255,21 @@ export function initProfileHandlers() {
       if (updated) await fetchDashboard();
     } catch (err) {
       handleActionError(err, 'Could not update currency.');
+    }
+  });
+
+  document.getElementById('cycleFrequencySelect')?.addEventListener('change', async (e) => {
+    const budgetCycleFrequency = e.target.value;
+    document.getElementById('cycleStartDayRow')?.classList.toggle('hidden', budgetCycleFrequency === 'SEMI_MONTHLY');
+    try {
+      const label = budgetCycleFrequency === 'SEMI_MONTHLY' ? 'Semi-Monthly (1st–15th & 16th–End)' : 'Monthly';
+      const updated = await patchProfile(
+        { budgetCycleFrequency },
+        `Budget cycle frequency updated to ${label}.`
+      );
+      if (updated) await fetchDashboard();
+    } catch (err) {
+      handleActionError(err, 'Could not update cycle frequency.');
     }
   });
 
@@ -330,5 +393,154 @@ export function initProfileHandlers() {
       state.referenceDate = e.target.value;
       fetchDashboard().catch((err) => handleActionError(err, 'Could not load dashboard.'));
     }
+  });
+
+  document.getElementById('createHouseholdBtn')?.addEventListener('click', async (e) => {
+    const name = document.getElementById('householdNameInput')?.value.trim() || 'Our Household';
+    await withButtonLoading(e.currentTarget, 'Creating...', async () => {
+      try {
+        const res = await apiFetch('/api/household', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name }),
+        });
+        if (!res.ok) {
+          showToast(await readErrorMessage(res, 'Could not create household.'), true);
+          return;
+        }
+        showToast('Household created! Invite your partner below.');
+        await fetchDashboard();
+      } catch (err) {
+        handleActionError(err, 'Could not create household.');
+      }
+    });
+  });
+
+  document.getElementById('joinHouseholdBtn')?.addEventListener('click', async (e) => {
+    const codeInput = document.getElementById('joinHouseholdCodeInput');
+    const code = codeInput?.value.trim().toUpperCase();
+    if (!code) {
+      showToast('Please enter the 6-character invite code.', true);
+      return;
+    }
+    await withButtonLoading(e.currentTarget, 'Joining...', async () => {
+      try {
+        const res = await apiFetch('/api/household/join', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ code }),
+        });
+        if (!res.ok) {
+          showToast(await readErrorMessage(res, 'Could not join household.'), true);
+          return;
+        }
+        if (codeInput) codeInput.value = '';
+        state.activeScope = 'household';
+        try { localStorage.setItem('pl_scope', 'household'); } catch {}
+        showToast('Joined household!');
+        await fetchDashboard();
+      } catch (err) {
+        handleActionError(err, 'Could not join household.');
+      }
+    });
+  });
+
+  document.getElementById('inviteHouseholdBtn')?.addEventListener('click', async (e) => {
+    await withButtonLoading(e.currentTarget, 'Generating...', async () => {
+      try {
+        const res = await apiFetch('/api/household/invite', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        if (!res.ok) {
+          showToast(await readErrorMessage(res, 'Could not create invite code.'), true);
+          return;
+        }
+        const data = await res.json();
+        const codeEl = document.getElementById('householdInviteCodeText');
+        if (codeEl) codeEl.textContent = data.invite.code;
+        document.getElementById('householdInviteCodeRow')?.classList.remove('hidden');
+        showToast('Invite code generated (valid for 24 hours).');
+      } catch (err) {
+        handleActionError(err, 'Could not create invite code.');
+      }
+    });
+  });
+
+  document.getElementById('copyHouseholdCodeBtn')?.addEventListener('click', async () => {
+    const code = document.getElementById('householdInviteCodeText')?.textContent?.trim();
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code);
+      showToast(`Copied invite code ${code}`);
+    } catch {
+      showToast(`Invite code: ${code}`);
+    }
+  });
+
+  document.getElementById('hhCycleFrequencySelect')?.addEventListener('change', async (e) => {
+    const budgetCycleFrequency = e.target.value;
+    document.getElementById('hhCycleStartDayRow')?.classList.toggle('hidden', budgetCycleFrequency === 'SEMI_MONTHLY');
+    try {
+      const res = await apiFetch('/api/household', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ budgetCycleFrequency }),
+      });
+      if (!res.ok) {
+        showToast(await readErrorMessage(res, 'Could not update household cycle.'), true);
+        return;
+      }
+      showToast('Household cycle frequency updated.');
+      await fetchDashboard();
+    } catch (err) {
+      handleActionError(err, 'Could not update household cycle.');
+    }
+  });
+
+  document.getElementById('hhCycleStartDaySelect')?.addEventListener('change', async (e) => {
+    const budgetCycleStartDay = Number(e.target.value);
+    try {
+      const res = await apiFetch('/api/household', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ budgetCycleStartDay }),
+      });
+      if (!res.ok) {
+        showToast(await readErrorMessage(res, 'Could not update household reset day.'), true);
+        return;
+      }
+      showToast(`Household reset day updated to Day ${budgetCycleStartDay}.`);
+      await fetchDashboard();
+    } catch (err) {
+      handleActionError(err, 'Could not update household reset day.');
+    }
+  });
+
+  document.getElementById('leaveHouseholdBtn')?.addEventListener('click', async (e) => {
+    const confirmed = await confirmDialog({
+      title: 'Leave household?',
+      message: 'You will switch back to your Personal ledger. Your Personal accounts and transactions will not be affected.',
+      confirmText: 'Leave',
+      cancelText: 'Cancel',
+      tone: 'danger',
+    });
+    if (!confirmed) return;
+    await withButtonLoading(e.currentTarget, 'Leaving...', async () => {
+      try {
+        const res = await apiFetch('/api/household/leave', { method: 'POST' });
+        if (!res.ok) {
+          showToast(await readErrorMessage(res, 'Could not leave household.'), true);
+          return;
+        }
+        state.activeScope = 'personal';
+        try { localStorage.setItem('pl_scope', 'personal'); } catch {}
+        showToast('Left household.');
+        await fetchDashboard();
+      } catch (err) {
+        handleActionError(err, 'Could not leave household.');
+      }
+    });
   });
 }

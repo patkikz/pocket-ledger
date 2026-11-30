@@ -176,10 +176,10 @@ export function createAppHandler({
     return `${mins}m ${secs}s`;
   }
 
-  function notifyUser(userId, reason = 'mutation') {
+  function notifyUser(userId, reason = 'mutation', extra = {}) {
     const clients = sseClients.get(userId);
     if (!clients || clients.size === 0) return;
-    const frame = `event: ledger_updated\ndata: ${JSON.stringify({ reason, ts: Date.now() })}\n\n`;
+    const frame = `event: ledger_updated\ndata: ${JSON.stringify({ reason, ts: Date.now(), ...extra })}\n\n`;
     for (const clientRes of clients) {
       try {
         clientRes.write(frame);
@@ -187,6 +187,24 @@ export function createAppHandler({
         clients.delete(clientRes);
       }
     }
+  }
+
+  function getRequestScope(url) {
+    return url.searchParams.get('scope') === 'household' ? 'household' : 'personal';
+  }
+
+  async function notifyScope(userId, reason, scope = 'personal') {
+    if (scope === 'household') {
+      const hh = await ledger.getUserHousehold(userId);
+      if (hh) {
+        const memberIds = await ledger.listHouseholdMemberIds(hh.id);
+        for (const memberId of memberIds) {
+          notifyUser(memberId, reason, { scope: 'household' });
+        }
+        return;
+      }
+    }
+    notifyUser(userId, reason, { scope: 'personal' });
   }
 
   const heartbeatTimer = setInterval(() => {
@@ -591,10 +609,11 @@ export function createAppHandler({
         }
 
         if (req.method === 'GET' && url.pathname === '/api/dashboard') {
+          const scope = getRequestScope(url);
           const refDate = url.searchParams.get('date') || new Date().toISOString().slice(0, 10);
-          const dash = await ledger.getCycleDashboard(userId, refDate);
+          const dash = await ledger.getCycleDashboard(userId, refDate, scope);
           const integrityAudits = await Promise.all(
-            dash.accounts.map((a) => ledger.verifyAccountIntegrity(userId, a.id))
+            dash.accounts.map((a) => ledger.verifyAccountIntegrity(userId, a.id, scope))
           );
           return replyJson(200, {
             ...dash,
@@ -603,15 +622,17 @@ export function createAppHandler({
         }
 
         if (req.method === 'GET' && url.pathname === '/api/transactions') {
+          const scope = getRequestScope(url);
           const limit = Number(url.searchParams.get('limit') || 30);
           const offset = Number(url.searchParams.get('offset') || 0);
           const type = url.searchParams.get('type') || 'ALL';
           const search = url.searchParams.get('q') || '';
-          const result = await ledger.listTransactions(userId, { limit, offset, type, search });
+          const result = await ledger.listTransactions(userId, { limit, offset, type, search, scope });
           return replyJson(200, result);
         }
 
         if (req.method === 'POST' && url.pathname === '/api/transactions') {
+          const scope = getRequestScope(url);
           const body = await readJsonBody(req);
           const tx = await ledger.recordTransaction(userId, {
             type: body.type,
@@ -621,11 +642,11 @@ export function createAppHandler({
             categoryId: body.categoryId || null,
             occurredOn: body.occurredOn || new Date().toISOString().slice(0, 10),
             note: body.note || '',
-          });
+          }, scope);
 
-          const dash = await ledger.getCycleDashboard(userId, tx.occurredOn);
+          const dash = await ledger.getCycleDashboard(userId, tx.occurredOn, scope);
           const catSummary = dash.categories.find((c) => c.id === tx.categoryId);
-          notifyUser(userId, 'transaction_created');
+          await notifyScope(userId, 'transaction_created', scope);
           return replyJson(201, {
             transaction: tx,
             categoryRemainingCapMinor: catSummary ? catSummary.remainingCapMinor : null,
@@ -635,6 +656,7 @@ export function createAppHandler({
 
         const txPatchMatch = url.pathname.match(/^\/api\/transactions\/([^/]+)$/);
         if (req.method === 'PATCH' && txPatchMatch) {
+          const scope = getRequestScope(url);
           const txId = txPatchMatch[1];
           const body = await readJsonBody(req);
           try {
@@ -643,8 +665,8 @@ export function createAppHandler({
               categoryId: body.categoryId !== undefined ? body.categoryId : undefined,
               occurredOn: body.occurredOn !== undefined ? body.occurredOn : undefined,
               note: body.note !== undefined ? body.note : undefined,
-            });
-            notifyUser(userId, 'transaction_updated');
+            }, scope);
+            await notifyScope(userId, 'transaction_updated', scope);
             return replyJson(200, { transaction: updated });
           } catch (err) {
             const status = /access denied|not found/i.test(err.message) ? 403 : 400;
@@ -654,6 +676,7 @@ export function createAppHandler({
 
         const accPatchMatch = url.pathname.match(/^\/api\/accounts\/([^/]+)$/);
         if (req.method === 'PATCH' && accPatchMatch) {
+          const scope = getRequestScope(url);
           const accountId = accPatchMatch[1];
           const body = await readJsonBody(req);
           try {
@@ -661,8 +684,8 @@ export function createAppHandler({
               name: body.name,
               includeInSafeToSpend: body.includeInSafeToSpend,
               isArchived: body.isArchived,
-            });
-            notifyUser(userId, 'account_updated');
+            }, scope);
+            await notifyScope(userId, 'account_updated', scope);
             return replyJson(200, { account });
           } catch (err) {
             const status = /access denied|not found/i.test(err.message) ? 403 : 400;
@@ -671,10 +694,11 @@ export function createAppHandler({
         }
 
         if (req.method === 'PATCH' && url.pathname === '/api/categories/reorder') {
+          const scope = getRequestScope(url);
           const body = await readJsonBody(req);
           try {
-            const categories = await ledger.reorderCategories(userId, body.orderedIds);
-            notifyUser(userId, 'category_updated');
+            const categories = await ledger.reorderCategories(userId, body.orderedIds, scope);
+            await notifyScope(userId, 'category_updated', scope);
             return replyJson(200, { categories });
           } catch (err) {
             const status = /access denied|not found/i.test(err.message) ? 403 : 400;
@@ -684,6 +708,7 @@ export function createAppHandler({
 
         const catPatchMatch = url.pathname.match(/^\/api\/categories\/([^/]+)$/);
         if (req.method === 'PATCH' && catPatchMatch) {
+          const scope = getRequestScope(url);
           const categoryId = catPatchMatch[1];
           const body = await readJsonBody(req);
           try {
@@ -695,8 +720,8 @@ export function createAppHandler({
               color: body.color,
               isArchived: body.isArchived,
               sortOrder: body.sortOrder,
-            });
-            notifyUser(userId, 'category_updated');
+            }, scope);
+            await notifyScope(userId, 'category_updated', scope);
             return replyJson(200, { category });
           } catch (err) {
             const status = /access denied|not found/i.test(err.message) ? 403 : 400;
@@ -704,10 +729,11 @@ export function createAppHandler({
           }
         }
         if (req.method === 'DELETE' && catPatchMatch) {
+          const scope = getRequestScope(url);
           const categoryId = catPatchMatch[1];
           try {
-            const category = await ledger.updateCategory(userId, categoryId, { isArchived: true });
-            notifyUser(userId, 'category_updated');
+            const category = await ledger.updateCategory(userId, categoryId, { isArchived: true }, scope);
+            await notifyScope(userId, 'category_updated', scope);
             return replyJson(200, { category });
           } catch (err) {
             const status = /access denied|not found/i.test(err.message) ? 403 : 400;
@@ -717,6 +743,7 @@ export function createAppHandler({
 
         const recurringPatchMatch = url.pathname.match(/^\/api\/recurring\/([^/]+)$/);
         if (req.method === 'PATCH' && recurringPatchMatch) {
+          const scope = getRequestScope(url);
           const ruleId = recurringPatchMatch[1];
           const body = await readJsonBody(req);
           try {
@@ -727,8 +754,8 @@ export function createAppHandler({
               categoryId: body.categoryId,
               nextDueDate: body.nextDueDate,
               isActive: body.isActive,
-            });
-            notifyUser(userId, 'recurring_updated');
+            }, scope);
+            await notifyScope(userId, 'recurring_updated', scope);
             return replyJson(200, { rule });
           } catch (err) {
             const status = /access denied|not found/i.test(err.message) ? 403 : 400;
@@ -738,10 +765,11 @@ export function createAppHandler({
 
         const voidMatch = url.pathname.match(/^\/api\/transactions\/([^/]+)\/void$/);
         if (req.method === 'POST' && voidMatch) {
+          const scope = getRequestScope(url);
           const txId = voidMatch[1];
           try {
-            const voided = await ledger.voidTransaction(userId, txId);
-            notifyUser(userId, 'transaction_voided');
+            const voided = await ledger.voidTransaction(userId, txId, scope);
+            await notifyScope(userId, 'transaction_voided', scope);
             return replyJson(200, { transaction: voided });
           } catch (err) {
             return replyJson(403, { error: err.message });
@@ -750,72 +778,81 @@ export function createAppHandler({
 
         const recurringPostMatch = url.pathname.match(/^\/api\/recurring\/([^/]+)\/post$/);
         if (req.method === 'POST' && recurringPostMatch) {
+          const scope = getRequestScope(url);
           const ruleId = recurringPostMatch[1];
           const body = await readJsonBody(req);
-          const result = await ledger.postRecurringRule(userId, ruleId, body);
-          notifyUser(userId, 'recurring_posted');
+          const result = await ledger.postRecurringRule(userId, ruleId, body, scope);
+          await notifyScope(userId, 'recurring_posted', scope);
           return replyJson(200, result);
         }
 
         const recurringSkipMatch = url.pathname.match(/^\/api\/recurring\/([^/]+)\/skip$/);
         if (req.method === 'POST' && recurringSkipMatch) {
+          const scope = getRequestScope(url);
           const ruleId = recurringSkipMatch[1];
-          const rule = await ledger.skipRecurringRuleCycle(userId, ruleId);
-          notifyUser(userId, 'recurring_skipped');
+          const rule = await ledger.skipRecurringRuleCycle(userId, ruleId, scope);
+          await notifyScope(userId, 'recurring_skipped', scope);
           return replyJson(200, { rule });
         }
 
         if (req.method === 'POST' && url.pathname === '/api/accounts/reconcile') {
+          const scope = getRequestScope(url);
           const body = await readJsonBody(req);
           const result = await ledger.reconcileAccountBalance(
             userId,
             body.accountId,
             Number(body.actualBalanceMinor),
             body.occurredOn || new Date().toISOString().slice(0, 10),
-            body.note || 'Weekly Desktop Balance Reconciliation'
+            body.note || 'Weekly Desktop Balance Reconciliation',
+            scope
           );
-          notifyUser(userId, 'account_reconciled');
+          await notifyScope(userId, 'account_reconciled', scope);
           return replyJson(200, result);
         }
 
         if (req.method === 'POST' && url.pathname === '/api/accounts') {
+          const scope = getRequestScope(url);
           const body = await readJsonBody(req);
           const account = await ledger.createAccount(userId, {
             name: body.name,
             type: body.type,
             initialBalanceMinor: Number(body.initialBalanceMinor || 0),
             includeInSafeToSpend: body.includeInSafeToSpend,
-          });
-          notifyUser(userId, 'account_created');
+          }, scope);
+          await notifyScope(userId, 'account_created', scope);
           return replyJson(201, { account });
         }
 
         if (req.method === 'POST' && url.pathname === '/api/categories') {
+          const scope = getRequestScope(url);
           const body = await readJsonBody(req);
           const category = await ledger.createCategory(userId, {
             name: body.name,
             kind: body.kind || 'EXPENSE',
             monthlyCapMinor: body.monthlyCapMinor !== null && body.monthlyCapMinor !== undefined ? Number(body.monthlyCapMinor) : null,
             color: body.color || '#6366f1',
-          });
-          notifyUser(userId, 'category_created');
+          }, scope);
+          await notifyScope(userId, 'category_created', scope);
           return replyJson(201, { category });
         }
 
         const catCapMatch = url.pathname.match(/^\/api\/categories\/([^/]+)\/cap$/);
         if (req.method === 'POST' && catCapMatch) {
+          const scope = getRequestScope(url);
           const categoryId = catCapMatch[1];
           const body = await readJsonBody(req);
           const category = await ledger.updateCategoryCap(
             userId,
             categoryId,
-            body.monthlyCapMinor !== null && body.monthlyCapMinor !== undefined ? Number(body.monthlyCapMinor) : null
+            body.monthlyCapMinor !== null && body.monthlyCapMinor !== undefined ? Number(body.monthlyCapMinor) : null,
+            scope
           );
-          notifyUser(userId, 'category_cap_updated');
+          await notifyScope(userId, 'category_cap_updated', scope);
           return replyJson(200, { category });
         }
 
         if (req.method === 'POST' && url.pathname === '/api/recurring') {
+          const scope = getRequestScope(url);
           const body = await readJsonBody(req);
           const rule = await ledger.createRecurringRule(userId, {
             title: body.title,
@@ -825,8 +862,8 @@ export function createAppHandler({
             categoryId: body.categoryId || null,
             frequency: body.frequency || 'MONTHLY',
             nextDueDate: body.nextDueDate,
-          });
-          notifyUser(userId, 'recurring_created');
+          }, scope);
+          await notifyScope(userId, 'recurring_created', scope);
           return replyJson(201, { rule });
         }
 
@@ -849,6 +886,7 @@ export function createAppHandler({
             ...(body.defaultAccountId !== undefined ? { defaultAccountId: body.defaultAccountId } : {}),
             ...(body.homeCurrencyCode !== undefined ? { homeCurrencyCode: body.homeCurrencyCode } : {}),
             ...(body.budgetCycleStartDay !== undefined ? { budgetCycleStartDay: body.budgetCycleStartDay } : {}),
+            ...(body.budgetCycleFrequency !== undefined ? { budgetCycleFrequency: body.budgetCycleFrequency } : {}),
           });
           notifyUser(userId, 'profile_updated');
           return replyJson(200, { user: updatedUser });
@@ -924,11 +962,100 @@ export function createAppHandler({
           return replyJson(200, { valid: true });
         }
 
+        if (req.method === 'GET' && url.pathname === '/api/household') {
+          const household = await ledger.getUserHousehold(userId);
+          return replyJson(200, { household });
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/household') {
+          const body = await readJsonBody(req);
+          try {
+            const household = await ledger.createHousehold(userId, { name: body.name });
+            await notifyScope(userId, 'household_created', 'household');
+            return replyJson(201, { household });
+          } catch (err) {
+            return replyJson(err.statusCode || 400, { error: err.message });
+          }
+        }
+
+        if (req.method === 'PATCH' && url.pathname === '/api/household') {
+          const body = await readJsonBody(req);
+          try {
+            const household = await ledger.updateHouseholdSettings(userId, {
+              name: body.name,
+              currencyCode: body.currencyCode,
+              budgetCycleFrequency: body.budgetCycleFrequency,
+              budgetCycleStartDay: body.budgetCycleStartDay,
+            });
+            await notifyScope(userId, 'household_updated', 'household');
+            return replyJson(200, { household });
+          } catch (err) {
+            return replyJson(err.statusCode || 400, { error: err.message });
+          }
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/household/invite') {
+          const body = await readJsonBody(req);
+          try {
+            const invite = await ledger.createHouseholdInvite(userId, {
+              invitedEmail: body.invitedEmail || null,
+            });
+            return replyJson(201, { invite });
+          } catch (err) {
+            return replyJson(err.statusCode || 400, { error: err.message });
+          }
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/household/join') {
+          const body = await readJsonBody(req);
+          try {
+            const household = await ledger.joinHouseholdByCode(userId, body.code);
+            await notifyScope(userId, 'household_joined', 'household');
+            return replyJson(200, { household });
+          } catch (err) {
+            return replyJson(err.statusCode || 400, { error: err.message });
+          }
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/household/leave') {
+          try {
+            const hh = await ledger.getUserHousehold(userId);
+            const memberIds = hh ? await ledger.listHouseholdMemberIds(hh.id) : [];
+            const result = await ledger.leaveHousehold(userId);
+            for (const memberId of memberIds) {
+              notifyUser(memberId, 'household_left', { scope: 'household' });
+            }
+            return replyJson(200, { ok: true, ...result });
+          } catch (err) {
+            return replyJson(err.statusCode || 400, { error: err.message });
+          }
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/household/contribute') {
+          const body = await readJsonBody(req);
+          try {
+            const result = await ledger.contributeToHousehold(userId, {
+              personalAccountId: body.personalAccountId,
+              householdAccountId: body.householdAccountId,
+              amountMinor: Number(body.amountMinor),
+              occurredOn: body.occurredOn || new Date().toISOString().slice(0, 10),
+              note: body.note || '',
+            });
+            await notifyScope(userId, 'household_contribute', 'personal');
+            await notifyScope(userId, 'household_contribute', 'household');
+            return replyJson(201, result);
+          } catch (err) {
+            const status = err.statusCode || (/access denied|not found/i.test(err.message) ? 403 : 400);
+            return replyJson(status, { error: err.message });
+          }
+        }
+
         if (req.method === 'GET' && url.pathname === '/api/export.csv') {
-          const csv = await ledger.exportLedgerCsv(userId);
+          const scope = getRequestScope(url);
+          const csv = await ledger.exportLedgerCsv(userId, scope);
           res.writeHead(200, {
             'content-type': 'text/csv; charset=utf-8',
-            'content-disposition': `attachment; filename="pocket-ledger-${userId}.csv"`,
+            'content-disposition': `attachment; filename="pocket-ledger-${scope}-${userId}.csv"`,
             ...authHeaders,
           });
           return res.end(csv);
