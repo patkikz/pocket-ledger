@@ -8,7 +8,7 @@ import {
   handleActionError,
   readErrorMessage,
 } from './state.js';
-import { fetchDashboard, renderAll, syncCategorySelection, updateKeypadReadout } from './dashboard.js';
+import { fetchDashboard, applyDashboardData, renderAll, syncCategorySelection, updateKeypadReadout } from './dashboard.js';
 
 export function initQuickEntryHandlers({ openAddCategoryModal }) {
   document.addEventListener('keydown', (e) => {
@@ -216,7 +216,14 @@ export function initQuickEntryHandlers({ openAddCategoryModal }) {
             ? ` • ${formatMoney(data.categoryRemainingCapMinor)} left in category`
             : '';
         showToast(`Saved ${formatMoney(data.transaction.amountMinor)}${remText}`);
-        await fetchDashboard();
+        const sameViewedCycle = data.dashboard
+          && state.referenceDate >= data.dashboard.cycleStart
+          && state.referenceDate <= data.dashboard.cycleEnd;
+        if (sameViewedCycle) {
+          applyDashboardData(data.dashboard);
+        } else {
+          await fetchDashboard();
+        }
       } catch (err) {
         handleActionError(err, 'Could not save transaction.');
       }

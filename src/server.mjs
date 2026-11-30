@@ -710,7 +710,7 @@ export function createAppHandler({
 
           const dash = await ledger.getCycleDashboard(userId, tx.occurredOn, scope);
           const catSummary = dash.categories.find((c) => c.id === tx.categoryId);
-          await notifyScope(userId, 'transaction_created', scope);
+          void notifyScope(userId, 'transaction_created', scope).catch(() => {});
           if (scope === 'household') void pushLatestToPeers(userId);
           return replyJson(201, {
             transaction: tx,

@@ -453,15 +453,8 @@ export function renderAll() {
   updateKeypadReadout();
 }
 
-export async function fetchDashboard() {
-  const res = await apiFetch(`/api/dashboard?date=${encodeURIComponent(state.referenceDate)}`, {
-    cache: 'no-store',
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    showToast(data.error || 'Could not load dashboard.', true);
-    return;
-  }
+export function applyDashboardData(data) {
+  if (!data) return;
   state.dashboard = data;
   state.user = data.user;
   state.currencyCode = (data.scope === 'household' && data.household?.currencyCode)
@@ -487,6 +480,18 @@ export async function fetchDashboard() {
   if (state.activeView === 'history' && onActivityInvalidate) {
     onActivityInvalidate();
   }
+}
+
+export async function fetchDashboard() {
+  const res = await apiFetch(`/api/dashboard?date=${encodeURIComponent(state.referenceDate)}`, {
+    cache: 'no-store',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    showToast(data.error || 'Could not load dashboard.', true);
+    return;
+  }
+  applyDashboardData(data);
 }
 
 function setOverviewCycleLoading(loading) {
@@ -559,6 +564,51 @@ export async function loadCycleWithSkeleton() {
     renderAll();
   } finally {
     setOverviewCycleLoading(false);
+  }
+}
+
+export function setAccountsLoading(loading) {
+  const viewAccounts = document.getElementById('view-accounts');
+  if (viewAccounts) {
+    viewAccounts.classList.toggle('is-accounts-loading', loading);
+  }
+  if (!loading) return;
+
+  const summaryMeta = document.getElementById('accountsSummaryMeta');
+  if (summaryMeta) {
+    summaryMeta.innerHTML = Array.from({ length: 2 })
+      .map(() => `<span class="skeleton-bar" style="width:110px;height:22px;border-radius:999px;"></span>`)
+      .join('');
+  }
+
+  const accountsGrid = document.getElementById('accountsGrid');
+  if (accountsGrid) {
+    accountsGrid.innerHTML = Array.from({ length: 3 })
+      .map(
+        () => `<div class="account-card" aria-hidden="true">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;margin-bottom:0.85rem;">
+            <div style="display:flex;flex-direction:column;gap:0.4rem;width:55%;">
+              <div class="skeleton-bar" style="width:72%;"></div>
+              <div class="skeleton-bar" style="width:45%;height:10px;"></div>
+            </div>
+            <div class="skeleton-bar" style="width:76px;height:18px;"></div>
+          </div>
+          <div class="skeleton-bar" style="width:40%;height:10px;"></div>
+        </div>`
+      )
+      .join('');
+  }
+}
+
+export async function loadAccountsWithSkeleton() {
+  setAccountsLoading(true);
+  try {
+    await fetchDashboard();
+  } catch (err) {
+    handleActionError(err, 'Could not load accounts.');
+    renderAll();
+  } finally {
+    setAccountsLoading(false);
   }
 }
 

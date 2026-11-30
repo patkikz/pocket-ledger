@@ -275,6 +275,27 @@ button:active, .chip:active, .key-btn:active, .tab-btn:active, .nav-tab:active, 
   height: 10px;
 }
 
+#view-accounts.is-accounts-loading #netLiquidityLabel {
+  color: transparent !important;
+  position: relative;
+  pointer-events: none;
+  user-select: none;
+}
+
+#view-accounts.is-accounts-loading #netLiquidityLabel::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 140px;
+  height: 24px;
+  border-radius: 8px;
+  background: linear-gradient(90deg, var(--shimmer-base) 25%, var(--shimmer-highlight) 50%, var(--shimmer-base) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.2s ease-in-out infinite;
+}
+
 .skeleton-bill-card {
   display: flex;
   align-items: center;

@@ -1,11 +1,11 @@
 import { state, openModal, switchView, parseRoute, setViewChangeHandler, applyTheme } from './js/state.js';
 import { initModalComponents } from './js/modal.js';
 import { initAuthHandlers, setAuthMode, setResetToken, showAuthError, showAuthView, showAppShell } from './js/auth.js';
-import { fetchDashboard, shiftReferenceMonth, resetToCurrentCycle, loadCycleWithSkeleton, syncScopeThumb } from './js/dashboard.js';
+import { fetchDashboard, shiftReferenceMonth, resetToCurrentCycle, loadCycleWithSkeleton, loadAccountsWithSkeleton, syncScopeThumb } from './js/dashboard.js';
 import { initQuickEntryHandlers } from './js/quick-entry.js';
 import { initAccountHandlers } from './js/accounts.js';
 import { initBudgetAndRecurringHandlers, openAddCategoryModal } from './js/budgets.js';
-import { initActivityHandlers, ensureActivityLoaded } from './js/activity.js';
+import { initActivityHandlers, ensureActivityLoaded, loadActivityPage } from './js/activity.js';
 import { initProfileHandlers } from './js/profile.js';
 import { initNotificationHandlers } from './js/notifications.js';
 import { initOnboardingHandlers } from './js/onboarding.js';
@@ -29,32 +29,50 @@ try {
 });
 
 // Global Navigation & Modal Chrome
-async function navigateHomeWithBootLoader() {
+function navigateHomeWithSkeleton() {
   switchView('home');
-  if (state.user && !state.dashboard) {
-    showBootLoader();
-    try {
-      await fetchDashboard();
-    } finally {
-      hideBootLoader();
-    }
-  } else if (state.user) {
-    fetchDashboard().catch(() => {});
+  if (state.user) {
+    loadCycleWithSkeleton();
+  }
+}
+
+function navigateAccountsWithSkeleton() {
+  switchView('accounts');
+  if (state.user) {
+    loadAccountsWithSkeleton();
+  }
+}
+
+function navigateHistoryWithSkeleton() {
+  if (state.user) {
+    state.activity.loadedOnce = false;
+  }
+  switchView('history');
+  if (state.user && !state.activity.isLoading) {
+    loadActivityPage({ reset: true });
   }
 }
 
 document.querySelectorAll('.nav-tab').forEach((tab) => {
   tab.addEventListener('click', () => {
     if (tab.dataset.view === 'home') {
-      navigateHomeWithBootLoader();
+      navigateHomeWithSkeleton();
+      return;
+    }
+    if (tab.dataset.view === 'accounts') {
+      navigateAccountsWithSkeleton();
+      return;
+    }
+    if (tab.dataset.view === 'history') {
+      navigateHistoryWithSkeleton();
       return;
     }
     switchView(tab.dataset.view);
   });
 });
-document.getElementById('brandHomeBtn')?.addEventListener('click', navigateHomeWithBootLoader);
-document.getElementById('brandHomeTitle')?.addEventListener('click', navigateHomeWithBootLoader);
-document.getElementById('seeAllActivityBtn').addEventListener('click', () => switchView('history'));
+document.getElementById('brandHomeBtn')?.addEventListener('click', navigateHomeWithSkeleton);
+document.getElementById('brandHomeTitle')?.addEventListener('click', navigateHomeWithSkeleton);
+document.getElementById('seeAllActivityBtn').addEventListener('click', navigateHistoryWithSkeleton);
 document.getElementById('prevCycleBtn').addEventListener('click', () => shiftReferenceMonth(-1));
 document.getElementById('nextCycleBtn').addEventListener('click', () => shiftReferenceMonth(1));
 document.getElementById('resetCycleBtn')?.addEventListener('click', resetToCurrentCycle);
@@ -77,7 +95,14 @@ document.querySelectorAll('.scope-pill').forEach((btn) => {
       b.classList.toggle('active', b.dataset.scope === nextScope);
     });
     syncScopeThumb();
-    loadCycleWithSkeleton();
+    if (state.activeView === 'accounts') {
+      loadAccountsWithSkeleton();
+    } else if (state.activeView === 'history') {
+      if (!state.activity.isLoading) loadActivityPage({ reset: true });
+      fetchDashboard().catch(() => {});
+    } else {
+      loadCycleWithSkeleton();
+    }
   });
 });
 

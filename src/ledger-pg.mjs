@@ -756,12 +756,17 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
 
   async function emitTransactionNotifications(actorUserId, tx, scope, { skipPartner = false } = {}) {
     if (!tx || tx.type === 'ADJUSTMENT') return;
-    const actor = await getUser(actorUserId);
+    const needHousehold = scope === 'household' && (tx.householdId && !skipPartner || (tx.type === 'EXPENSE' && tx.categoryId));
+    const needCategory = tx.type === 'EXPENSE' && tx.categoryId;
+    const [actor, hh, cat] = await Promise.all([
+      getUser(actorUserId),
+      needHousehold ? getUserHousehold(actorUserId) : Promise.resolve(null),
+      needCategory ? getCategory(actorUserId, tx.categoryId, scope) : Promise.resolve(null),
+    ]);
     if (!actor) return;
     const actorName = actor.displayName || actor.email.split('@')[0];
 
     if (scope === 'household' && tx.householdId && !skipPartner) {
-      const hh = await getUserHousehold(actorUserId);
       const currency = hh?.currencyCode || actor.homeCurrencyCode;
       const amtStr = formatNotifMoney(tx.amountMinor, currency);
       const actionVerb = tx.type === 'INCOME' ? 'added income' : tx.type === 'REFUND' ? 'logged a refund of' : tx.type === 'TRANSFER' ? 'transferred' : 'logged';
@@ -769,23 +774,23 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       const title = `${actorName} ${actionVerb} ${amtStr}${catPart}`;
       const body = tx.note ? `${hh?.name || 'Household'} · ${tx.note}` : (hh?.name || 'Household');
       const memberIds = await listHouseholdMemberIds(tx.householdId);
-      for (const memberId of memberIds) {
-        if (memberId !== actorUserId) {
-          await createNotification(memberId, {
-            householdId: tx.householdId,
-            kind: 'PARTNER_ACTIVITY',
-            title,
-            body,
-            linkView: 'home',
-            linkScope: 'household',
-          });
-        }
-      }
+      await Promise.all(
+        memberIds
+          .filter((memberId) => memberId !== actorUserId)
+          .map((memberId) =>
+            createNotification(memberId, {
+              householdId: tx.householdId,
+              kind: 'PARTNER_ACTIVITY',
+              title,
+              body,
+              linkView: 'home',
+              linkScope: 'household',
+            })
+          )
+      );
     }
 
-    if (tx.type === 'EXPENSE' && tx.categoryId) {
-      const hh = scope === 'household' ? await getUserHousehold(actorUserId) : null;
-      const cat = await getCategory(actorUserId, tx.categoryId, scope);
+    if (needCategory) {
       if (cat && cat.kind === 'EXPENSE' && cat.monthlyCapMinor && cat.monthlyCapMinor > 0) {
         const cycleStartDay = hh ? hh.budgetCycleStartDay : actor.budgetCycleStartDay;
         const cycleFrequency = hh ? hh.budgetCycleFrequency : actor.budgetCycleFrequency;
@@ -809,17 +814,19 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
             ? `${cat.name} hit ${pct}% (over budget)`
             : `${cat.name} reached ${pct}% of cap`;
           const targets = scope === 'household' && hh ? await listHouseholdMemberIds(hh.id) : [actorUserId];
-          for (const targetId of targets) {
-            await createNotification(targetId, {
-              householdId: hh?.id ?? null,
-              kind: 'BUDGET_ALERT',
-              title: label,
-              body: hh ? `${hh.name} · Monthly Budgets` : 'Personal · Monthly Budgets',
-              linkView: 'home',
-              linkScope: scope,
-              dedupKey: `cap:${cat.id}:${cycleStart}:${threshold}`,
-            });
-          }
+          await Promise.all(
+            targets.map((targetId) =>
+              createNotification(targetId, {
+                householdId: hh?.id ?? null,
+                kind: 'BUDGET_ALERT',
+                title: label,
+                body: hh ? `${hh.name} · Monthly Budgets` : 'Personal · Monthly Budgets',
+                linkView: 'home',
+                linkScope: scope,
+                dedupKey: `cap:${cat.id}:${cycleStart}:${threshold}`,
+              })
+            )
+          );
         }
       }
     }
