@@ -126,6 +126,9 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
   const pool = injectedPool || new Pool({
     connectionString,
     ssl: isLocal ? false : { rejectUnauthorized: false },
+    max: 10,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 5_000,
   });
 
   const txStorage = new AsyncLocalStorage();
@@ -2017,6 +2020,31 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     };
   }
 
+  async function verifyAllAccountsIntegrity(userId, scope = 'personal', preloadedAccounts = null) {
+    const resolved = await resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
+    const [accounts, sumRows] = await Promise.all([
+      preloadedAccounts ? Promise.resolve(preloadedAccounts) : listAccounts(userId, scope),
+      queryAll(`
+        SELECT account_id, COALESCE(SUM(signed_amount_minor), 0) AS ledger_sum
+        FROM ledger_entries
+        WHERE ${sf.sql} AND voided_at IS NULL
+        GROUP BY account_id
+      `, sf.params),
+    ]);
+    const sumByAccountId = new Map(sumRows.map((r) => [r.account_id, Number(r.ledger_sum ?? 0)]));
+    return accounts.map((acc) => {
+      const ledgerSumMinor = sumByAccountId.get(acc.id) ?? 0;
+      return {
+        accountId: acc.id,
+        cachedBalanceMinor: acc.cachedBalanceMinor,
+        ledgerSumMinor,
+        driftMinor: acc.cachedBalanceMinor - ledgerSumMinor,
+        isValid: acc.cachedBalanceMinor === ledgerSumMinor,
+      };
+    });
+  }
+
   async function getRecurringRule(userId, ruleId, scope = 'personal') {
     const resolved = await resolveScope(userId, scope);
     const sf = scopeFilter(resolved, 'r', 2);
@@ -2168,10 +2196,11 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
   }
 
   async function getCycleDashboard(userId, referenceDateStr = new Date().toISOString().slice(0, 10), scope = 'personal') {
-    const user = await getUser(userId);
+    const [user, resolved] = await Promise.all([
+      getUser(userId),
+      resolveScope(userId, scope),
+    ]);
     if (!user) throw new Error('User not found');
-    const resolved = await resolveScope(userId, scope);
-    const household = resolved.household || await getUserHousehold(userId);
     const sf = scopeFilter(resolved);
     const sfTx = scopeFilter(resolved, 't');
     const sfRule = scopeFilter(resolved, 'r');
@@ -2184,7 +2213,76 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       cycleStartDay,
       cycleFrequency
     );
-    const accounts = await listAccounts(userId, scope);
+    const [csY, csM, csD] = cycleStart.split('-').map(Number);
+    const prevRefDt = new Date(Date.UTC(csY, csM - 1, csD - 1));
+    const { cycleStart: prevCycleStart, cycleEnd: prevCycleEnd } = getBudgetCycleWindow(
+      prevRefDt.toISOString().slice(0, 10),
+      cycleStartDay,
+      cycleFrequency
+    );
+
+    const [
+      household,
+      accounts,
+      periodRows,
+      prevPeriodRows,
+      allCategoryRows,
+      recurringRows,
+      txRows,
+    ] = await Promise.all([
+      resolved.household ? Promise.resolve(resolved.household) : getUserHousehold(userId),
+      listAccounts(userId, scope),
+      queryAll(`
+        SELECT type, category_id, COALESCE(SUM(amount_minor), 0) AS sum_minor
+        FROM transactions
+        WHERE ${sf.sql}
+          AND voided_at IS NULL
+          AND occurred_on >= $${sf.nextIdx}
+          AND occurred_on <= $${sf.nextIdx + 1}
+          AND type IN ('INCOME', 'EXPENSE', 'REFUND')
+        GROUP BY type, category_id
+      `, [...sf.params, cycleStart, cycleEnd]),
+      queryAll(`
+        SELECT type, category_id, COALESCE(SUM(amount_minor), 0) AS sum_minor
+        FROM transactions
+        WHERE ${sf.sql}
+          AND voided_at IS NULL
+          AND occurred_on >= $${sf.nextIdx}
+          AND occurred_on <= $${sf.nextIdx + 1}
+          AND type IN ('INCOME', 'EXPENSE', 'REFUND')
+        GROUP BY type, category_id
+      `, [...sf.params, prevCycleStart, prevCycleEnd]),
+      queryAll(`
+        SELECT * FROM categories WHERE ${sf.sql} ORDER BY sort_order ASC, usage_count DESC, name ASC
+      `, sf.params),
+      queryAll(`
+        SELECT r.*, a.name AS account_name, c.name AS category_name
+        FROM recurring_rules r
+        JOIN accounts a ON a.id = r.account_id
+        LEFT JOIN categories c ON c.id = r.category_id
+        WHERE ${sfRule.sql} AND r.is_active = TRUE
+        ORDER BY r.next_due_date ASC
+      `, sfRule.params),
+      queryAll(`
+        SELECT t.*,
+               a.name AS account_name,
+               da.name AS transfer_destination_account_name,
+               c.name AS category_name,
+               c.icon AS category_icon,
+               c.color AS category_color,
+               u.display_name AS author_display_name,
+               u.email AS author_email,
+               u.avatar_color AS author_avatar_color
+        FROM transactions t
+        JOIN accounts a ON a.id = t.account_id
+        LEFT JOIN accounts da ON da.id = t.transfer_destination_account_id
+        LEFT JOIN categories c ON c.id = t.category_id
+        LEFT JOIN users u ON u.id = t.user_id
+        WHERE ${sfTx.sql}
+        ORDER BY t.occurred_on DESC, t.created_at DESC
+        LIMIT 100
+      `, sfTx.params),
+    ]);
 
     let safeLiquidAssetsMinor = 0;
     let netLiquidityMinor = 0;
@@ -2198,17 +2296,6 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
         safeLiquidAssetsMinor += acc.cachedBalanceMinor;
       }
     }
-
-    const periodRows = await queryAll(`
-      SELECT type, category_id, COALESCE(SUM(amount_minor), 0) AS sum_minor
-      FROM transactions
-      WHERE ${sf.sql}
-        AND voided_at IS NULL
-        AND occurred_on >= $${sf.nextIdx}
-        AND occurred_on <= $${sf.nextIdx + 1}
-        AND type IN ('INCOME', 'EXPENSE', 'REFUND')
-      GROUP BY type, category_id
-    `, [...sf.params, cycleStart, cycleEnd]);
 
     let totalIncomeMinor = 0;
     let totalSpentMinor = 0;
@@ -2227,25 +2314,6 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       }
     }
 
-    const [csY, csM, csD] = cycleStart.split('-').map(Number);
-    const prevRefDt = new Date(Date.UTC(csY, csM - 1, csD - 1));
-    const { cycleStart: prevCycleStart, cycleEnd: prevCycleEnd } = getBudgetCycleWindow(
-      prevRefDt.toISOString().slice(0, 10),
-      cycleStartDay,
-      cycleFrequency
-    );
-
-    const prevPeriodRows = await queryAll(`
-      SELECT type, category_id, COALESCE(SUM(amount_minor), 0) AS sum_minor
-      FROM transactions
-      WHERE ${sf.sql}
-        AND voided_at IS NULL
-        AND occurred_on >= $${sf.nextIdx}
-        AND occurred_on <= $${sf.nextIdx + 1}
-        AND type IN ('INCOME', 'EXPENSE', 'REFUND')
-      GROUP BY type, category_id
-    `, [...sf.params, prevCycleStart, prevCycleEnd]);
-
     let previousTotalIncomeMinor = 0;
     let previousTotalSpentMinor = 0;
     const prevCategorySpendMap = new Map();
@@ -2263,21 +2331,19 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       }
     }
 
-    const rawCategories = await queryAll(`
-      SELECT * FROM categories WHERE ${sf.sql} AND is_archived = FALSE ORDER BY sort_order ASC, usage_count DESC, name ASC
-    `, sf.params);
-
-    const archivedCategories = (await queryAll(`
-      SELECT * FROM categories WHERE ${sf.sql} AND is_archived = TRUE ORDER BY name ASC
-    `, sf.params)).map((c) => ({
-      id: c.id,
-      name: c.name,
-      kind: c.kind,
-      icon: c.icon,
-      color: c.color,
-      monthlyCapMinor: c.monthly_cap_minor !== null ? Number(c.monthly_cap_minor) : null,
-      isArchived: true,
-    }));
+    const rawCategories = allCategoryRows.filter((c) => !c.is_archived);
+    const archivedCategories = allCategoryRows
+      .filter((c) => c.is_archived)
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((c) => ({
+        id: c.id,
+        name: c.name,
+        kind: c.kind,
+        icon: c.icon,
+        color: c.color,
+        monthlyCapMinor: c.monthly_cap_minor !== null ? Number(c.monthly_cap_minor) : null,
+        isArchived: true,
+      }));
 
     let totalMonthlyCapMinor = 0;
     const categories = rawCategories.map((c) => {
@@ -2301,15 +2367,6 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
       };
     });
 
-    const recurringRows = await queryAll(`
-      SELECT r.*, a.name AS account_name, c.name AS category_name
-      FROM recurring_rules r
-      JOIN accounts a ON a.id = r.account_id
-      LEFT JOIN categories c ON c.id = r.category_id
-      WHERE ${sfRule.sql} AND r.is_active = TRUE
-      ORDER BY r.next_due_date ASC
-    `, sfRule.params);
-
     let unpaidRecurringMinor = 0;
     const dueRecurringRules = recurringRows.map((r) => {
       const amt = Number(r.default_amount_minor);
@@ -2331,26 +2388,6 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     });
 
     const safeToSpendMinor = safeLiquidAssetsMinor - unpaidRecurringMinor;
-
-    const txRows = await queryAll(`
-      SELECT t.*,
-             a.name AS account_name,
-             da.name AS transfer_destination_account_name,
-             c.name AS category_name,
-             c.icon AS category_icon,
-             c.color AS category_color,
-             u.display_name AS author_display_name,
-             u.email AS author_email,
-             u.avatar_color AS author_avatar_color
-      FROM transactions t
-      JOIN accounts a ON a.id = t.account_id
-      LEFT JOIN accounts da ON da.id = t.transfer_destination_account_id
-      LEFT JOIN categories c ON c.id = t.category_id
-      LEFT JOIN users u ON u.id = t.user_id
-      WHERE ${sfTx.sql}
-      ORDER BY t.occurred_on DESC, t.created_at DESC
-      LIMIT 100
-    `, sfTx.params);
 
     const recentTransactions = txRows.map((row) => ({
       id: row.id,
@@ -2598,6 +2635,7 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     voidTransaction,
     reconcileAccountBalance,
     verifyAccountIntegrity,
+    verifyAllAccountsIntegrity,
     getBudgetCycleWindow,
     createRecurringRule,
     getRecurringRule,

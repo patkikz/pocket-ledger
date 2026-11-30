@@ -1,6 +1,8 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createLedgerDb } from './ledger.mjs';
 import { createPostgresLedger } from './ledger-pg.mjs';
@@ -93,12 +95,46 @@ function readJsonBody(req) {
   });
 }
 
+const COMPRESSIBLE_EXTS = new Set(['.html', '.css', '.js', '.json', '.svg']);
+const staticAssetCache = new Map();
+
+function acceptsGzip(req) {
+  const enc = req?.headers?.['accept-encoding'];
+  return typeof enc === 'string' && /\bgzip\b/i.test(enc);
+}
+
+function getStaticAsset(filePath) {
+  const stat = fs.statSync(filePath);
+  const cached = staticAssetCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs) {
+    return cached;
+  }
+  const raw = fs.readFileSync(filePath);
+  const ext = path.extname(filePath);
+  const gz = COMPRESSIBLE_EXTS.has(ext) && raw.length >= 1024 ? zlib.gzipSync(raw) : null;
+  const etag = `"${crypto.createHash('sha1').update(raw).digest('hex').slice(0, 16)}"`;
+  const entry = { mtimeMs: stat.mtimeMs, raw, gz, etag, ext };
+  staticAssetCache.set(filePath, entry);
+  return entry;
+}
+
 function sendJson(res, statusCode, payload, extraHeaders = {}) {
+  const jsonBuf = Buffer.from(JSON.stringify(payload));
+  if (jsonBuf.length >= 1024 && acceptsGzip(res._req)) {
+    const gz = zlib.gzipSync(jsonBuf);
+    res.writeHead(statusCode, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-encoding': 'gzip',
+      vary: 'Accept-Encoding',
+      ...extraHeaders,
+    });
+    return res.end(gz);
+  }
   res.writeHead(statusCode, {
     'content-type': 'application/json; charset=utf-8',
     ...extraHeaders,
   });
-  res.end(JSON.stringify(payload));
+  res.end(jsonBuf);
 }
 
 export function createAppHandler({
@@ -248,6 +284,7 @@ export function createAppHandler({
   }
 
   const handler = async (req, res) => {
+    res._req = req;
     try {
       await ensureReady();
       const url = new URL(req.url, 'http://localhost');
@@ -637,9 +674,11 @@ export function createAppHandler({
           const scope = getRequestScope(url);
           const refDate = url.searchParams.get('date') || new Date().toISOString().slice(0, 10);
           const dash = await ledger.getCycleDashboard(userId, refDate, scope);
-          const integrityAudits = await Promise.all(
-            dash.accounts.map((a) => ledger.verifyAccountIntegrity(userId, a.id, scope))
-          );
+          const integrityAudits = ledger.verifyAllAccountsIntegrity
+            ? await ledger.verifyAllAccountsIntegrity(userId, scope, dash.accounts)
+            : await Promise.all(
+                dash.accounts.map((a) => ledger.verifyAccountIntegrity(userId, a.id, scope))
+              );
           return replyJson(200, {
             ...dash,
             integrityAudits,
@@ -1177,15 +1216,30 @@ export function createAppHandler({
         return res.end('Not found');
       }
 
-      const ext = path.extname(filePath);
-      const cacheControl = ext === '.html' || ext === '.js' || ext === '.css'
+      const asset = getStaticAsset(filePath);
+      const cacheControl = asset.ext === '.html' || asset.ext === '.js' || asset.ext === '.css'
         ? 'no-cache, must-revalidate'
         : 'public, max-age=3600';
-      res.writeHead(200, {
-        'content-type': MIME_TYPES[ext] || 'application/octet-stream',
+      if (req.headers?.['if-none-match'] === asset.etag) {
+        res.writeHead(304, {
+          etag: asset.etag,
+          'cache-control': cacheControl,
+        });
+        return res.end();
+      }
+      const headers = {
+        'content-type': MIME_TYPES[asset.ext] || 'application/octet-stream',
         'cache-control': cacheControl,
-      });
-      res.end(fs.readFileSync(filePath));
+        etag: asset.etag,
+      };
+      if (asset.gz && acceptsGzip(req)) {
+        headers['content-encoding'] = 'gzip';
+        headers.vary = 'Accept-Encoding';
+        res.writeHead(200, headers);
+        return res.end(asset.gz);
+      }
+      res.writeHead(200, headers);
+      res.end(asset.raw);
     } catch (err) {
       const status = err?.statusCode && Number.isInteger(err.statusCode) ? err.statusCode : 400;
       sendJson(res, status, { error: err.message || 'Bad request' });

@@ -30,17 +30,16 @@ try {
 
 // Global Navigation & Modal Chrome
 async function navigateHomeWithBootLoader() {
-  showBootLoader();
-  const minDelay = new Promise((resolve) => setTimeout(resolve, 450));
   switchView('home');
-  try {
-    if (state.user) {
-      await Promise.all([fetchDashboard(), minDelay]);
-    } else {
-      await minDelay;
+  if (state.user && !state.dashboard) {
+    showBootLoader();
+    try {
+      await fetchDashboard();
+    } finally {
+      hideBootLoader();
     }
-  } finally {
-    hideBootLoader();
+  } else if (state.user) {
+    fetchDashboard().catch(() => {});
   }
 }
 
@@ -130,8 +129,7 @@ window.addEventListener('popstate', () => {
 });
 initAuthHandlers({
   onAuthenticated: async () => {
-    await featureInitPromise;
-    await fetchDashboard();
+    await Promise.all([featureInitPromise, fetchDashboard()]);
     const { viewName, accountTab } = parseRoute(window.location.pathname);
     switchView(viewName, { push: false, accountTab });
   },
@@ -176,14 +174,11 @@ function hideBootLoader() {
 }
 
 async function boot() {
-  const bootStartedAt = Date.now();
   document.getElementById('txDateInput').value = state.referenceDate;
   const resetToken = new URLSearchParams(window.location.search).get('resetToken');
   if (resetToken) {
     setResetToken(resetToken);
     showAuthView({ demoEnabled: false });
-    const elapsed = Date.now() - bootStartedAt;
-    if (elapsed < 450) await new Promise((r) => setTimeout(r, 450 - elapsed));
     hideBootLoader();
     return;
   }
@@ -197,10 +192,9 @@ async function boot() {
     const data = await res.json();
     state.demoEnabled = Boolean(data.demoEnabled);
     if (data.authenticated && data.user) {
-      await featureInitPromise;
       showAppShell(data.user);
       requirePinIfEnabled(data.user);
-      await fetchDashboard();
+      await Promise.all([featureInitPromise, fetchDashboard()]);
       const { viewName, accountTab } = parseRoute(window.location.pathname);
       switchView(viewName, { push: false, accountTab });
     } else {
@@ -212,8 +206,6 @@ async function boot() {
       showAuthError('Unable to connect to PocketLedger. Please try again.');
     }
   } finally {
-    const elapsed = Date.now() - bootStartedAt;
-    if (elapsed < 450) await new Promise((r) => setTimeout(r, 450 - elapsed));
     hideBootLoader();
   }
 }
