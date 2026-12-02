@@ -1,8 +1,11 @@
 import { state, apiFetch, showToast, getUserInitials } from './state.js';
 
+export const BACKGROUND_LOCK_MS = 2 * 60 * 1000;
+
 let enteredPin = '';
 let verifying = false;
 let lockoutTimer = null;
+let hiddenAtMs = null;
 
 function formatCountdown(totalSeconds) {
   const s = Math.max(0, Math.ceil(totalSeconds));
@@ -84,8 +87,37 @@ function setPinError(msg = '') {
 
 export function clearPinSession() {
   stopPinCountdown();
+  hiddenAtMs = null;
   enteredPin = '';
   document.getElementById('pinLockOverlay')?.classList.add('hidden');
+}
+
+export function shouldLockAfterBackground(backgroundedAtMs, nowMs = Date.now(), graceMs = BACKGROUND_LOCK_MS) {
+  if (typeof backgroundedAtMs !== 'number' || !Number.isFinite(backgroundedAtMs)) return false;
+  return nowMs - backgroundedAtMs >= graceMs;
+}
+
+function isAppLocked() {
+  const overlay = document.getElementById('pinLockOverlay');
+  return Boolean(overlay && !overlay.classList.contains('hidden'));
+}
+
+function markAppBackgrounded(nowMs = Date.now()) {
+  if (!state.user?.hasPin || !isStandalonePwa()) return;
+  if (hiddenAtMs === null) {
+    hiddenAtMs = nowMs;
+  }
+}
+
+function checkBackgroundLockTimeout(nowMs = Date.now()) {
+  if (document.visibilityState === 'hidden') return;
+  const backgroundedAt = hiddenAtMs;
+  hiddenAtMs = null;
+  if (!state.user?.hasPin || !isStandalonePwa()) return;
+  if (isAppLocked()) return;
+  if (shouldLockAfterBackground(backgroundedAt, nowMs)) {
+    lockAppNow(state.user);
+  }
 }
 
 export function lockAppNow(user = state.user) {
@@ -142,6 +174,7 @@ async function submitPin() {
       return;
     }
     stopPinCountdown();
+    hiddenAtMs = null;
     enteredPin = '';
     renderDots();
     setPinError('');
@@ -197,20 +230,24 @@ export function initPinLockHandlers() {
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden' && state.user?.hasPin) {
-      lockAppNow(state.user);
+    if (document.visibilityState === 'hidden') {
+      markAppBackgrounded();
+    } else if (document.visibilityState === 'visible') {
+      checkBackgroundLockTimeout();
     }
   });
 
   window.addEventListener('pagehide', () => {
-    if (state.user?.hasPin) {
-      lockAppNow(state.user);
-    }
+    markAppBackgrounded();
   });
 
   window.addEventListener('pageshow', (e) => {
-    if (e.persisted && state.user?.hasPin) {
-      lockAppNow(state.user);
+    if (e.persisted) {
+      checkBackgroundLockTimeout();
     }
+  });
+
+  window.addEventListener('focus', () => {
+    checkBackgroundLockTimeout();
   });
 }

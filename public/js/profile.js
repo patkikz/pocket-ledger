@@ -404,11 +404,6 @@ export function initProfileHandlers() {
         }
         const data = await res.json();
         state.user = data.user;
-        try {
-          sessionStorage.setItem('pl_pin_unlocked', data.user.id);
-        } catch {
-          // ignore
-        }
         e.target.reset();
         renderProfile(data.user, state.dashboard?.accounts || []);
         showToast('App PIN saved.');
