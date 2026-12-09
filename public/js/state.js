@@ -26,6 +26,7 @@ export const state = {
   selectedDestinationAccountId: null,
   selectedCategoryId: null,
   dashboard: null,
+  insightsCycles: 6,
   activity: {
     items: [],
     totalCount: 0,
@@ -102,6 +103,7 @@ export function parseRoute(pathname = window.location.pathname) {
   const clean = (pathname || '/').replace(/\/+$/, '') || '/';
   if (clean === '/accounts') return { viewName: 'accounts', accountTab: 'preferences' };
   if (clean === '/activity') return { viewName: 'history', accountTab: 'preferences' };
+  if (clean === '/insights') return { viewName: 'insights', accountTab: 'preferences' };
   if (clean === '/profile/security' || clean === '/account/security') return { viewName: 'profile', accountTab: 'security' };
   if (clean === '/profile/notifications' || clean === '/account/notifications') return { viewName: 'profile', accountTab: 'notifications' };
   if (clean === '/profile' || clean === '/profile/preferences' || clean === '/account' || clean === '/account/preferences') {
@@ -113,6 +115,7 @@ export function parseRoute(pathname = window.location.pathname) {
 export function buildRoutePath(viewName, accountTab = 'preferences') {
   if (viewName === 'accounts') return '/accounts';
   if (viewName === 'history') return '/activity';
+  if (viewName === 'insights') return '/insights';
   if (viewName === 'profile') {
     if (accountTab === 'security') return '/profile/security';
     if (accountTab === 'notifications') return '/profile/notifications';
@@ -153,6 +156,8 @@ export function switchView(viewName, { push = true, accountTab = state.activeAcc
 
 const SCOPED_API_PREFIXES = [
   '/api/dashboard',
+  '/api/insights',
+  '/api/goals',
   '/api/transactions',
   '/api/accounts',
   '/api/categories',

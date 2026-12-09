@@ -44,6 +44,7 @@ test('createPostgresLedger.init creates all 7 tables with BIGINT minor units and
   assert.match(ddl, /CREATE TABLE IF NOT EXISTS recurring_rules/i);
   assert.match(ddl, /CREATE TABLE IF NOT EXISTS transactions/i);
   assert.match(ddl, /CREATE TABLE IF NOT EXISTS ledger_entries/i);
+  assert.match(ddl, /CREATE TABLE IF NOT EXISTS savings_goals/i);
   assert.match(ddl, /cached_balance_minor BIGINT/i);
 
   const ok = await ledger.healthCheck();

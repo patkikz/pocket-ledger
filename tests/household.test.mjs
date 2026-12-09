@@ -212,6 +212,21 @@ test('Household workspace: create, invite, join, pool 15th/30th salaries with au
   const marketTx = hhDashAfter.json().recentTransactions.find((t) => t.note === 'Market');
   assert.equal(marketTx.authorDisplayName, 'Ana');
 
+  // Household Partner Split summary shows both members' contributions, share %, and spending
+  const summaryAfter = hhDashAfter.json().householdSummary;
+  assert.ok(summaryAfter, 'householdSummary should be returned in household scope');
+  assert.equal(summaryAfter.totalContributedMinor, 4500000);
+  assert.equal(summaryAfter.totalSpentMinor, 350000);
+  assert.equal(summaryAfter.members.length, 2);
+  const patSummary = summaryAfter.members.find((m) => m.email === 'pat@example.com');
+  const anaSummary = summaryAfter.members.find((m) => m.email === 'wife@example.com');
+  assert.equal(patSummary.contributedMinor, 2500000);
+  assert.equal(patSummary.spentMinor, 0);
+  assert.equal(patSummary.contributionSharePct, 56);
+  assert.equal(anaSummary.contributedMinor, 2000000);
+  assert.equal(anaSummary.spentMinor, 350000);
+  assert.equal(anaSummary.contributionSharePct, 44);
+
   // Personal ledgers remain strictly isolated
   const wifePersonal = await invokeHandler(handler, {
     method: 'GET',
@@ -220,6 +235,7 @@ test('Household workspace: create, invite, join, pool 15th/30th salaries with au
   });
   assert.equal(wifePersonal.json().accounts.length, 0);
   assert.equal(wifePersonal.json().safeToSpendMinor, 0);
+  assert.equal(wifePersonal.json().householdSummary, null, 'Personal dashboard must omit householdSummary');
 
   // Pat contributes 250.00 (25000 minor) from Personal Wallet -> Joint Pool
   const patPersonalId = patPersonalAcc.json().account.id;

@@ -395,6 +395,14 @@
         </svg>
         <span>Activity</span>
       </button>
+      <button type="button" class="nav-tab" data-view="insights">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="20" x2="18" y2="10"/>
+          <line x1="12" y1="20" x2="12" y2="4"/>
+          <line x1="6" y1="20" x2="6" y2="14"/>
+        </svg>
+        <span>Insights</span>
+      </button>
     </nav>
   </header>
 
@@ -484,6 +492,18 @@
         </div>
       </div>
 
+      <!-- Household Split Summary (visible only in Household scope) -->
+      <div class="section-block hidden" id="householdSplitSection">
+        <div class="section-header">
+          <h2 class="section-title">Partner Split</h2>
+          <button type="button" class="text-link" id="householdSplitContributeBtn">+ Contribute</button>
+        </div>
+        <div class="household-split-card">
+          <div class="split-bar" id="householdSplitBar" aria-hidden="true"></div>
+          <div class="split-member-list" id="householdSplitList"></div>
+        </div>
+      </div>
+
       <!-- Upcoming Bills -->
       <div class="section-block" id="recurringSection">
         <div class="section-header">
@@ -529,6 +549,16 @@
         <div class="accounts-summary-meta" id="accountsSummaryMeta"></div>
       </div>
       <div class="accounts-grid" id="accountsGrid"></div>
+      <div class="section-block" id="goalsSection" style="margin-top:1.35rem;">
+        <div class="section-header">
+          <div>
+            <h2 class="section-title">Savings Goals</h2>
+            <p class="section-hint">Earmark targets or transfer from a wallet</p>
+          </div>
+          <button type="button" class="text-link" id="openAddGoalBtn">+ Add goal</button>
+        </div>
+        <div class="goals-grid" id="goalsGrid"></div>
+      </div>
     </section>
 
     <!-- VIEW 3: FULL ACTIVITY & CSV EXPORT -->
@@ -577,7 +607,29 @@
       <div id="activityScrollSentinel" class="scroll-sentinel" aria-hidden="true"></div>
     </section>
 
-    <!-- VIEW 4: ACCOUNT SETTINGS (opened from Avatar Dropdown -> Account) -->
+    <!-- VIEW 4: SPENDING INSIGHTS & TRENDS -->
+    <section id="view-insights" class="view-section">
+      <div class="section-header" style="margin-bottom:0.85rem;">
+        <div>
+          <h2 class="section-title">Spending Insights</h2>
+          <p class="section-hint">Category breakdown &amp; multi-cycle trends</p>
+        </div>
+        <div class="insights-range-pills" id="insightsRangePills" role="group" aria-label="Cycle range">
+          <button type="button" class="filter-pill" data-insight-cycles="3">3 cycles</button>
+          <button type="button" class="filter-pill active" data-insight-cycles="6">6 cycles</button>
+          <button type="button" class="filter-pill" data-insight-cycles="12">12 cycles</button>
+        </div>
+      </div>
+      <div class="insights-body">
+        <div class="insights-summary-row" id="insightsSummaryRow"></div>
+        <div class="insights-grid">
+          <div class="insights-card" id="insightsDonutCard"></div>
+          <div class="insights-card" id="insightsTrendCard"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 5: ACCOUNT SETTINGS (opened from Avatar Dropdown -> Account) -->
     <section id="view-profile" class="view-section">
       <div class="account-topbar">
         <button type="button" class="account-back-btn" id="backToDashboardBtn">
@@ -1235,6 +1287,10 @@
           <input type="number" step="0.01" min="0.01" id="payBillAmount" class="input-field" inputmode="decimal" required />
         </div>
         <div class="field-group">
+          <label for="payBillAccount" class="field-label">Account / Wallet</label>
+          <select id="payBillAccount" class="input-field" required></select>
+        </div>
+        <div class="field-group">
           <label for="payBillDate" class="field-label">Date Paid</label>
           <input type="date" id="payBillDate" class="input-field" required />
         </div>
@@ -1243,6 +1299,93 @@
           <input type="text" id="payBillNote" class="input-field" placeholder="e.g. Paid via GCash" />
         </div>
         <button type="submit" class="submit-btn" id="confirmPayBillBtn">Confirm &amp; Mark Paid</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- ADD / EDIT SAVINGS GOAL MODAL -->
+  <div id="goalModalOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="goalModalTitle">
+    <div class="modal-sheet modal-sheet-sm">
+      <div class="modal-header">
+        <h2 id="goalModalTitle" class="modal-title">Add Savings Goal</h2>
+        <button type="button" class="icon-btn" data-close-modal="goalModalOverlay" aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+      <form id="goalForm" class="settings-form">
+        <input type="hidden" id="editGoalId" />
+        <div class="field-group">
+          <label for="goalNameInput" class="field-label">Goal Name</label>
+          <input type="text" id="goalNameInput" class="input-field" placeholder="e.g. Emergency Fund, Japan Trip" required />
+        </div>
+        <div class="field-group">
+          <label for="goalTargetInput" class="field-label">Target Amount</label>
+          <input type="number" step="0.01" min="0.01" id="goalTargetInput" class="input-field" placeholder="e.g. 5000.00" inputmode="decimal" required />
+        </div>
+        <div class="field-group">
+          <label for="goalSavedInput" class="field-label">Already Saved</label>
+          <input type="number" step="0.01" min="0" id="goalSavedInput" class="input-field" placeholder="0.00" inputmode="decimal" value="0" />
+        </div>
+        <div class="field-group">
+          <label for="goalLinkedAccount" class="field-label">Linked Account (optional)</label>
+          <select id="goalLinkedAccount" class="input-field"></select>
+        </div>
+        <div class="field-group">
+          <label for="goalTargetDateInput" class="field-label">Target Date (optional)</label>
+          <input type="date" id="goalTargetDateInput" class="input-field" />
+        </div>
+        <div class="field-group">
+          <span class="field-label">Color</span>
+          <input type="hidden" id="goalColorInput" value="#10b981" />
+          <div class="color-swatch-row" id="goalColorSwatches" role="radiogroup" aria-label="Goal color">
+            <button type="button" class="color-swatch selected" data-goal-swatch="#10b981" style="background:#10b981;" aria-label="Emerald" aria-checked="true"></button>
+            <button type="button" class="color-swatch" data-goal-swatch="#6366f1" style="background:#6366f1;" aria-label="Indigo" aria-checked="false"></button>
+            <button type="button" class="color-swatch" data-goal-swatch="#0ea5e9" style="background:#0ea5e9;" aria-label="Sky" aria-checked="false"></button>
+            <button type="button" class="color-swatch" data-goal-swatch="#f59e0b" style="background:#f59e0b;" aria-label="Amber" aria-checked="false"></button>
+            <button type="button" class="color-swatch" data-goal-swatch="#f43f5e" style="background:#f43f5e;" aria-label="Rose" aria-checked="false"></button>
+            <button type="button" class="color-swatch" data-goal-swatch="#8b5cf6" style="background:#8b5cf6;" aria-label="Violet" aria-checked="false"></button>
+          </div>
+        </div>
+        <button type="submit" class="submit-btn" id="saveGoalBtn">Save Goal</button>
+        <button type="button" class="btn-danger hidden" id="deleteGoalBtn">Remove Goal</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- CONTRIBUTE TO SAVINGS GOAL MODAL -->
+  <div id="contributeGoalOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="contributeGoalTitle">
+    <div class="modal-sheet modal-sheet-sm">
+      <div class="modal-header">
+        <h2 id="contributeGoalTitle" class="modal-title">Add Funds</h2>
+        <button type="button" class="icon-btn" data-close-modal="contributeGoalOverlay" aria-label="Close">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+      <form id="contributeGoalForm" class="settings-form">
+        <input type="hidden" id="contributeGoalId" />
+        <div class="field-group">
+          <label for="contributeGoalAmount" class="field-label">Amount</label>
+          <input type="number" step="0.01" min="0.01" id="contributeGoalAmount" class="input-field" inputmode="decimal" required />
+        </div>
+        <div class="field-group">
+          <label for="contributeGoalSource" class="field-label">Transfer from Wallet (optional)</label>
+          <select id="contributeGoalSource" class="input-field"></select>
+        </div>
+        <div class="field-group">
+          <label for="contributeGoalDate" class="field-label">Date</label>
+          <input type="date" id="contributeGoalDate" class="input-field" required />
+        </div>
+        <div class="field-group">
+          <label for="contributeGoalNote" class="field-label">Note (optional)</label>
+          <input type="text" id="contributeGoalNote" class="input-field" placeholder="e.g. Monthly savings transfer" />
+        </div>
+        <button type="submit" class="submit-btn" id="confirmContributeGoalBtn">Add Funds</button>
       </form>
     </div>
   </div>

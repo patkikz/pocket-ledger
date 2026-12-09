@@ -2,6 +2,8 @@ import { state, formatMoney, showToast, apiFetch, handleActionError, getTodayIso
 import { renderProfile } from './profile.js';
 import { maybeShowOnboarding } from './onboarding.js';
 import { markLocalDashboardFresh } from './realtime.js';
+import { refreshInsightsIfActive } from './insights.js';
+import { renderGoalsSection } from './goals.js';
 
 let onActivityInvalidate = null;
 
@@ -202,6 +204,49 @@ export function renderAll() {
   if (unpaidEl) unpaidEl.textContent = formatMoney(d.unpaidRecurringMinor);
   document.getElementById('kpiCardDebt').textContent = formatMoney(d.creditCardDebtMinor);
 
+  const splitSection = document.getElementById('householdSplitSection');
+  if (splitSection) {
+    const summary = d.scope === 'household' ? d.householdSummary : null;
+    splitSection.classList.toggle('hidden', !summary);
+    if (summary) {
+      const splitBar = document.getElementById('householdSplitBar');
+      const splitList = document.getElementById('householdSplitList');
+      if (splitBar) {
+        if (summary.totalContributedMinor > 0) {
+          splitBar.innerHTML = summary.members
+            .filter((m) => m.contributedMinor > 0)
+            .map(
+              (m) =>
+                `<div class="split-bar-seg" style="width:${m.contributionSharePct}%;background:${m.avatarColor || '#6366f1'};" title="${m.displayName}: ${m.contributionSharePct}%"></div>`
+            )
+            .join('');
+        } else {
+          splitBar.innerHTML = `<div class="split-bar-empty"></div>`;
+        }
+      }
+      if (splitList) {
+        splitList.innerHTML = summary.members
+          .map((m) => {
+            const nameEl = document.createElement('span');
+            nameEl.textContent = m.displayName;
+            const safeName = nameEl.innerHTML;
+            return `<div class="split-member-row">
+              <div class="split-member-meta">
+                <span class="split-member-dot" style="background:${m.avatarColor || '#6366f1'};"></span>
+                <span class="split-member-name">${safeName}</span>
+                <span class="split-member-share">${m.contributionSharePct}%</span>
+              </div>
+              <div class="split-member-stats">
+                <span class="text-emerald">+${formatMoney(m.contributedMinor)}</span>
+                <span class="tx-sub">${formatMoney(m.spentMinor)} spent</span>
+              </div>
+            </div>`;
+          })
+          .join('');
+      }
+    }
+  }
+
   const dueRules = d.dueRecurringRules.filter((r) => r.isDueInCycle);
   const recurringList = document.getElementById('recurringList');
   if (dueRules.length === 0) {
@@ -379,6 +424,8 @@ export function renderAll() {
       .join('');
   }
 
+  renderGoalsSection(d.savingsGoals || []);
+
   const transferSubRow = document.getElementById('transferSubRow');
   const isTransferMode = state.txType === 'TRANSFER' || state.txType === 'CONTRIBUTE';
   if (transferSubRow) {
@@ -478,6 +525,7 @@ export function applyDashboardData(data) {
 
   syncCategorySelection();
   renderAll();
+  refreshInsightsIfActive({ force: true });
   state.activity.loadedOnce = false;
   if (state.activeView === 'history' && onActivityInvalidate) {
     onActivityInvalidate();
@@ -597,6 +645,22 @@ export function setAccountsLoading(loading) {
             <div class="skeleton-bar" style="width:76px;height:18px;"></div>
           </div>
           <div class="skeleton-bar" style="width:40%;height:10px;"></div>
+        </div>`
+      )
+      .join('');
+  }
+
+  const goalsGrid = document.getElementById('goalsGrid');
+  if (goalsGrid) {
+    goalsGrid.innerHTML = Array.from({ length: 2 })
+      .map(
+        () => `<div class="goal-card" aria-hidden="true">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
+            <div class="skeleton-bar" style="width:52%;"></div>
+            <div class="skeleton-bar" style="width:36px;"></div>
+          </div>
+          <div class="skeleton-bar" style="width:100%;height:8px;border-radius:999px;"></div>
+          <div class="skeleton-bar" style="width:45%;height:10px;"></div>
         </div>`
       )
       .join('');

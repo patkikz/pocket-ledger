@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pocketledger-shell-v41';
+const CACHE_NAME = 'pocketledger-shell-v44';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -11,8 +11,10 @@ const SHELL_ASSETS = [
   '/js/onboarding.js',
   '/js/auth.js',
   '/js/dashboard.js',
+  '/js/insights.js',
   '/js/quick-entry.js',
   '/js/accounts.js',
+  '/js/goals.js',
   '/js/budgets.js',
   '/js/swipe.js',
   '/js/activity.js',

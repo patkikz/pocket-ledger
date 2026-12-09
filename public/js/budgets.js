@@ -387,6 +387,14 @@ export function initBudgetAndRecurringHandlers() {
       document.getElementById('payBillRuleId').value = rule.id;
       document.getElementById('payBillModalTitle').textContent = `Pay ${rule.title}`;
       document.getElementById('payBillAmount').value = (rule.defaultAmountMinor / 100).toFixed(2);
+      const payBillAccEl = document.getElementById('payBillAccount');
+      if (payBillAccEl) {
+        const activeAccounts = (state.dashboard?.accounts || []).filter((a) => !a.isArchived);
+        payBillAccEl.innerHTML = activeAccounts
+          .map((a) => `<option value="${a.id}">${a.name}</option>`)
+          .join('');
+        payBillAccEl.value = rule.accountId;
+      }
       document.getElementById('payBillDate').value = rule.nextDueDate || state.referenceDate;
       document.getElementById('payBillNote').value = `${rule.title}`;
       openModal('payBillOverlay');
@@ -415,6 +423,7 @@ export function initBudgetAndRecurringHandlers() {
     e.preventDefault();
     const ruleId = document.getElementById('payBillRuleId').value;
     const amountMinor = Math.round(Number(document.getElementById('payBillAmount').value) * 100);
+    const accountId = document.getElementById('payBillAccount')?.value || undefined;
     const occurredOn = document.getElementById('payBillDate').value;
     const note = document.getElementById('payBillNote').value.trim();
     if (!ruleId || !Number.isInteger(amountMinor) || amountMinor <= 0) {
@@ -427,7 +436,7 @@ export function initBudgetAndRecurringHandlers() {
         const res = await apiFetch(`/api/recurring/${ruleId}/post`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ amountMinor, occurredOn, note }),
+          body: JSON.stringify({ amountMinor, ...(accountId ? { accountId } : {}), occurredOn, note }),
         });
         if (!res.ok) {
           showToast(await readErrorMessage(res, 'Could not post bill.'), true);

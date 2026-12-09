@@ -102,6 +102,41 @@ test('1-Tap Recurring Reminders calculate Safe-to-Spend and advance nextDueDate 
   assert.equal(ledger.getAccount(user.id, savings.id).cachedBalanceMinor, 500000);
 });
 
+test('Pay Bill accountId override debits selected wallet without mutating rule default and blocks other-tenant account', () => {
+  const ledger = createLedgerDb(':memory:');
+  const owner = ledger.createUser({ email: 'billoverride@example.com', homeCurrencyCode: 'USD', budgetCycleStartDay: 1 });
+  const stranger = ledger.createUser({ email: 'stranger@example.com', homeCurrencyCode: 'USD', budgetCycleStartDay: 1 });
+
+  const checking = ledger.createAccount(owner.id, { name: 'Checking', type: 'CASH_CHECKING', initialBalanceMinor: 100000, occurredOn: '2026-11-01' });
+  const creditCard = ledger.createAccount(owner.id, { name: 'Credit Card', type: 'CREDIT_CARD', initialBalanceMinor: 0, occurredOn: '2026-11-01' });
+  const strangerAcc = ledger.createAccount(stranger.id, { name: 'Stranger Wallet', type: 'CASH_CHECKING', initialBalanceMinor: 50000, occurredOn: '2026-11-01' });
+  const cat = ledger.createCategory(owner.id, { name: 'Utilities', kind: 'EXPENSE', monthlyCapMinor: 50000 });
+
+  const internetRule = ledger.createRecurringRule(owner.id, {
+    title: 'Fiber Internet',
+    type: 'EXPENSE',
+    defaultAmountMinor: 25000,
+    accountId: checking.id,
+    categoryId: cat.id,
+    frequency: 'MONTHLY',
+    nextDueDate: '2026-11-15',
+  });
+
+  // Override accountId to pay via Credit Card instead of Checking
+  const posted = ledger.postRecurringRule(owner.id, internetRule.id, { accountId: creditCard.id });
+  assert.equal(posted.transaction.accountId, creditCard.id);
+  assert.equal(posted.rule.accountId, checking.id, 'Rule default accountId must stay unchanged');
+  assert.equal(ledger.getAccount(owner.id, checking.id).cachedBalanceMinor, 100000);
+  assert.equal(ledger.getAccount(owner.id, creditCard.id).cachedBalanceMinor, -25000);
+
+  // Reject cross-tenant account override
+  assert.throws(
+    () => ledger.postRecurringRule(owner.id, internetRule.id, { accountId: strangerAcc.id }),
+    /access denied|not found/i
+  );
+  assert.equal(ledger.getAccount(stranger.id, strangerAcc.id).cachedBalanceMinor, 50000);
+});
+
 test('Criterion #5: CSV Export exports 100% of ledger rows and reconciles identically to in-app account balances', () => {
   const ledger = createLedgerDb(':memory:');
   const user = ledger.createUser({ email: 'export@example.com', homeCurrencyCode: 'USD', budgetCycleStartDay: 1 });

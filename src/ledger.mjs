@@ -2,6 +2,13 @@ import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  buildHouseholdSummary,
+  buildCycleWindows,
+  buildSpendingInsights,
+  formatGoalRow,
+  assertNonNegativeIntegerMinor,
+} from './ledger-shared.mjs';
 
 const VALID_ACCOUNT_TYPES = new Set(['CASH_CHECKING', 'SAVINGS', 'CREDIT_CARD']);
 const VALID_CATEGORY_KINDS = new Set(['EXPENSE', 'INCOME']);
@@ -276,6 +283,24 @@ export function createLedgerDb(dbPath = ':memory:') {
     );
 
     CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id);
+
+    CREATE TABLE IF NOT EXISTS savings_goals (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id),
+      household_id TEXT,
+      name TEXT NOT NULL,
+      target_amount_minor INTEGER NOT NULL CHECK (target_amount_minor > 0),
+      saved_amount_minor INTEGER NOT NULL DEFAULT 0 CHECK (saved_amount_minor >= 0),
+      linked_account_id TEXT REFERENCES accounts(id),
+      target_date TEXT,
+      color TEXT NOT NULL DEFAULT '#10b981',
+      is_archived INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_savings_goals_user ON savings_goals(user_id);
+    CREATE INDEX IF NOT EXISTS idx_savings_goals_household ON savings_goals(household_id);
   `);
 
   const userColumns = db.prepare(`PRAGMA table_info(users)`).all();
@@ -2266,13 +2291,14 @@ export function createLedgerDb(dbPath = ':memory:') {
     return runInTransaction(() => {
       const rule = getRecurringRule(userId, ruleId, scope);
       const amountMinor = overrides.amountMinor !== undefined ? overrides.amountMinor : rule.defaultAmountMinor;
+      const accountId = overrides.accountId || rule.accountId;
       const occurredOn = overrides.occurredOn || rule.nextDueDate;
       const note = overrides.note !== undefined ? overrides.note : `${rule.title} (1-Tap Recurring)`;
 
       const tx = recordTransaction(userId, {
         type: rule.type,
         amountMinor,
-        accountId: rule.accountId,
+        accountId,
         transferDestinationAccountId: rule.transferDestinationAccountId,
         categoryId: rule.categoryId,
         occurredOn,
@@ -2569,9 +2595,32 @@ export function createLedgerDb(dbPath = ':memory:') {
     const smartDefaultAccountId = (!resolved.householdId && user.lastUsedAccountId) || (accounts[0]?.id ?? null);
     const smartDefaultCategoryId = expenseCategories[0]?.id ?? null;
 
+    let householdSummary = null;
+    if (resolved.householdId) {
+      const memberRows = db.prepare(`
+        SELECT hm.user_id, hm.role, u.display_name, u.email, u.avatar_color
+        FROM household_members hm
+        JOIN users u ON u.id = hm.user_id
+        WHERE hm.household_id = ?
+        ORDER BY hm.role DESC, hm.joined_at ASC
+      `).all(resolved.householdId);
+      const memberTxRows = db.prepare(`
+        SELECT user_id, type, COALESCE(SUM(amount_minor), 0) AS sum_minor
+        FROM transactions
+        WHERE household_id = ?
+          AND voided_at IS NULL
+          AND occurred_on >= ?
+          AND occurred_on <= ?
+          AND type IN ('INCOME', 'EXPENSE', 'REFUND')
+        GROUP BY user_id, type
+      `).all(resolved.householdId, cycleStart, cycleEnd);
+      householdSummary = buildHouseholdSummary(memberRows, memberTxRows);
+    }
+
     return {
       scope: resolved.scope,
       household,
+      householdSummary,
       user: { ...user, household },
       cycleStart,
       cycleEnd,
@@ -2596,7 +2645,212 @@ export function createLedgerDb(dbPath = ':memory:') {
       categories,
       archivedCategories,
       dueRecurringRules,
+      savingsGoals: listSavingsGoals(userId, scope),
       recentTransactions,
+    };
+  }
+
+  function listSavingsGoals(userId, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, 'g');
+    const rows = db.prepare(`
+      SELECT g.*, a.name AS linked_account_name
+      FROM savings_goals g
+      LEFT JOIN accounts a ON a.id = g.linked_account_id
+      WHERE ${sf.sql} AND g.is_archived = 0
+      ORDER BY g.created_at ASC
+    `).all(...sf.params);
+    return rows.map(formatGoalRow);
+  }
+
+  function getSavingsGoal(userId, goalId, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved, 'g');
+    const row = db.prepare(`
+      SELECT g.*, a.name AS linked_account_name
+      FROM savings_goals g
+      LEFT JOIN accounts a ON a.id = g.linked_account_id
+      WHERE g.id = ? AND ${sf.sql}
+    `).get(goalId, ...sf.params);
+    if (!row) throw new Error(`Savings goal not found or access denied for tenant ${userId}`);
+    return formatGoalRow(row);
+  }
+
+  function createSavingsGoal(userId, {
+    id = crypto.randomUUID(),
+    name,
+    targetAmountMinor,
+    savedAmountMinor = 0,
+    linkedAccountId = null,
+    targetDate = null,
+    color = '#10b981',
+  }, scope = 'personal') {
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    if (!cleanName) throw new TypeError('Savings goal name is required');
+    assertPositiveIntegerMinor(targetAmountMinor, 'targetAmountMinor');
+    assertNonNegativeIntegerMinor(savedAmountMinor, 'savedAmountMinor');
+    const resolved = resolveScope(userId, scope);
+    const cleanLinkedId = linkedAccountId ? String(linkedAccountId).trim() : null;
+    if (cleanLinkedId) {
+      requireOwnedAccount(userId, cleanLinkedId, 'Linked account', scope);
+    }
+    const cleanDate = targetDate ? String(targetDate).trim() : null;
+    const now = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO savings_goals (
+        id, user_id, household_id, name, target_amount_minor, saved_amount_minor,
+        linked_account_id, target_date, color, is_archived, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+    `).run(
+      id,
+      userId,
+      resolved.householdId,
+      cleanName,
+      targetAmountMinor,
+      savedAmountMinor,
+      cleanLinkedId,
+      cleanDate || null,
+      color || '#10b981',
+      now,
+      now
+    );
+    return getSavingsGoal(userId, id, scope);
+  }
+
+  function updateSavingsGoal(userId, goalId, {
+    name,
+    targetAmountMinor,
+    savedAmountMinor,
+    linkedAccountId,
+    targetDate,
+    color,
+    isArchived,
+  } = {}, scope = 'personal') {
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
+    const goal = getSavingsGoal(userId, goalId, scope);
+    const nextName = name !== undefined ? String(name).trim() : goal.name;
+    if (!nextName) throw new TypeError('Savings goal name cannot be empty');
+    const nextTarget = targetAmountMinor !== undefined ? targetAmountMinor : goal.targetAmountMinor;
+    assertPositiveIntegerMinor(nextTarget, 'targetAmountMinor');
+    const nextSaved = savedAmountMinor !== undefined ? savedAmountMinor : goal.savedAmountMinor;
+    assertNonNegativeIntegerMinor(nextSaved, 'savedAmountMinor');
+    let nextLinkedId = goal.linkedAccountId;
+    if (linkedAccountId !== undefined) {
+      nextLinkedId = linkedAccountId ? String(linkedAccountId).trim() : null;
+      if (nextLinkedId) {
+        requireOwnedAccount(userId, nextLinkedId, 'Linked account', scope);
+      }
+    }
+    const nextTargetDate = targetDate !== undefined ? (targetDate ? String(targetDate).trim() : null) : goal.targetDate;
+    const nextColor = color !== undefined && color ? String(color).trim() : goal.color;
+    const nextArchived = isArchived !== undefined ? (isArchived ? 1 : 0) : (goal.isArchived ? 1 : 0);
+    const now = new Date().toISOString();
+
+    db.prepare(`
+      UPDATE savings_goals
+      SET name = ?, target_amount_minor = ?, saved_amount_minor = ?,
+          linked_account_id = ?, target_date = ?, color = ?, is_archived = ?, updated_at = ?
+      WHERE id = ? AND ${sf.sql}
+    `).run(
+      nextName,
+      nextTarget,
+      nextSaved,
+      nextLinkedId,
+      nextTargetDate,
+      nextColor,
+      nextArchived,
+      now,
+      goalId,
+      ...sf.params
+    );
+    return getSavingsGoal(userId, goalId, scope);
+  }
+
+  function contributeToSavingsGoal(userId, goalId, {
+    amountMinor,
+    sourceAccountId = null,
+    occurredOn = new Date().toISOString().slice(0, 10),
+    note = '',
+  }, scope = 'personal') {
+    assertPositiveIntegerMinor(amountMinor, 'amountMinor');
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
+    return runInTransaction(() => {
+      const goal = getSavingsGoal(userId, goalId, scope);
+      let tx = null;
+      if (sourceAccountId) {
+        if (!goal.linkedAccountId) {
+          throw new Error('Link a destination account to this goal before transferring funds');
+        }
+        if (sourceAccountId === goal.linkedAccountId) {
+          throw new Error('Source and destination goal accounts must be different');
+        }
+        tx = recordTransaction(userId, {
+          type: 'TRANSFER',
+          amountMinor,
+          accountId: sourceAccountId,
+          transferDestinationAccountId: goal.linkedAccountId,
+          occurredOn,
+          note: String(note || '').trim() || `Goal: ${goal.name}`,
+        }, scope);
+      }
+      const now = new Date().toISOString();
+      db.prepare(`
+        UPDATE savings_goals
+        SET saved_amount_minor = saved_amount_minor + ?, updated_at = ?
+        WHERE id = ? AND ${sf.sql}
+      `).run(amountMinor, now, goalId, ...sf.params);
+      return {
+        goal: getSavingsGoal(userId, goalId, scope),
+        transaction: tx,
+      };
+    });
+  }
+
+  function getSpendingInsights(
+    userId,
+    referenceDateStr = new Date().toISOString().slice(0, 10),
+    scope = 'personal',
+    { cycles = 6, user: preUser = null } = {}
+  ) {
+    const user = preUser || getUser(userId);
+    if (!user) throw new Error('User not found');
+    const resolved = resolveScope(userId, scope);
+    const sf = scopeFilter(resolved);
+    const cycleStartDay = resolved.household ? resolved.household.budgetCycleStartDay : user.budgetCycleStartDay;
+    const cycleFrequency = resolved.household ? resolved.household.budgetCycleFrequency : user.budgetCycleFrequency;
+
+    const windows = buildCycleWindows(
+      referenceDateStr,
+      cycleStartDay,
+      cycleFrequency,
+      cycles,
+      getBudgetCycleWindow
+    );
+    const earliestStart = windows[0].cycleStart;
+    const latestEnd = windows[windows.length - 1].cycleEnd;
+
+    const txRows = db.prepare(`
+      SELECT occurred_on, type, category_id, amount_minor
+      FROM transactions
+      WHERE ${sf.sql}
+        AND voided_at IS NULL
+        AND occurred_on >= ?
+        AND occurred_on <= ?
+        AND type IN ('INCOME', 'EXPENSE', 'REFUND')
+    `).all(...sf.params, earliestStart, latestEnd);
+
+    const categories = db.prepare(`
+      SELECT id, name, color
+      FROM categories
+      WHERE ${sf.sql} AND kind = 'EXPENSE'
+    `).all(...sf.params);
+
+    return {
+      scope: resolved.scope,
+      cycleFrequency,
+      ...buildSpendingInsights({ windows, txRows, categories }),
     };
   }
 
@@ -2801,6 +3055,12 @@ export function createLedgerDb(dbPath = ':memory:') {
     skipRecurringRuleCycle,
     updateRecurringRule,
     getCycleDashboard,
+    getSpendingInsights,
+    listSavingsGoals,
+    getSavingsGoal,
+    createSavingsGoal,
+    updateSavingsGoal,
+    contributeToSavingsGoal,
     listTransactions,
     exportLedgerCsv,
   };

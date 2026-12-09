@@ -12,6 +12,8 @@ import { initOnboardingHandlers } from './js/onboarding.js';
 import { initPinLockHandlers, requirePinIfEnabled } from './js/pin-lock.js';
 import { initRealtimeWakeRefresh } from './js/realtime.js';
 import { initPullToRefresh } from './js/pull-to-refresh.js';
+import { initInsightsHandlers, loadInsightsWithSkeleton, invalidateInsightsCache } from './js/insights.js';
+import { initGoalHandlers } from './js/goals.js';
 
 try {
   applyTheme(localStorage.getItem('pl_theme') || 'system');
@@ -53,6 +55,16 @@ function navigateHistoryWithSkeleton() {
   }
 }
 
+function navigateInsightsWithSkeleton() {
+  if (state.user) {
+    invalidateInsightsCache();
+  }
+  switchView('insights');
+  if (state.user) {
+    loadInsightsWithSkeleton({ force: true });
+  }
+}
+
 document.querySelectorAll('.nav-tab').forEach((tab) => {
   tab.addEventListener('click', () => {
     if (tab.dataset.view === 'home') {
@@ -65,6 +77,10 @@ document.querySelectorAll('.nav-tab').forEach((tab) => {
     }
     if (tab.dataset.view === 'history') {
       navigateHistoryWithSkeleton();
+      return;
+    }
+    if (tab.dataset.view === 'insights') {
+      navigateInsightsWithSkeleton();
       return;
     }
     switchView(tab.dataset.view);
@@ -99,6 +115,9 @@ document.querySelectorAll('.scope-pill').forEach((btn) => {
       loadAccountsWithSkeleton();
     } else if (state.activeView === 'history') {
       if (!state.activity.isLoading) loadActivityPage({ reset: true });
+      fetchDashboard().catch(() => {});
+    } else if (state.activeView === 'insights') {
+      loadInsightsWithSkeleton({ force: true });
       fetchDashboard().catch(() => {});
     } else {
       loadCycleWithSkeleton();
@@ -146,6 +165,7 @@ document.addEventListener('click', (e) => {
 // Initialize Feature Modules (auth first, secondary handlers chunked after first paint)
 setViewChangeHandler((viewName) => {
   if (viewName === 'history') ensureActivityLoaded();
+  if (viewName === 'insights' && state.user) loadInsightsWithSkeleton();
 });
 window.addEventListener('popstate', () => {
   if (!state.user) return;
@@ -165,8 +185,10 @@ const featureInitPromise = (async () => {
   initModalComponents();
   initQuickEntryHandlers({ openAddCategoryModal });
   initAccountHandlers();
+  initGoalHandlers();
   await nextFrame();
   initBudgetAndRecurringHandlers();
+  initInsightsHandlers();
   initActivityHandlers();
   initProfileHandlers();
 initNotificationHandlers();

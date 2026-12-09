@@ -2,6 +2,7 @@ import {
   state,
   formatMoney,
   showToast,
+  openModal,
   closeModal,
   apiFetch,
   withButtonLoading,
@@ -111,6 +112,11 @@ export function initQuickEntryHandlers({ openAddCategoryModal }) {
     const btn = e.target.closest('[data-transfer-sub]');
     if (!btn) return;
     setQuickEntryMode(btn.dataset.transferSub);
+  });
+
+  document.getElementById('householdSplitContributeBtn')?.addEventListener('click', () => {
+    openModal('quickEntryOverlay');
+    setQuickEntryMode('CONTRIBUTE');
   });
 
   document.getElementById('sourceAccountStrip').addEventListener('click', (e) => {

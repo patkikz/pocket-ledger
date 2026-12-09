@@ -698,6 +698,14 @@ export function createAppHandler({
           });
         }
 
+        if (req.method === 'GET' && url.pathname === '/api/insights') {
+          const scope = getRequestScope(url);
+          const refDate = url.searchParams.get('date') || new Date().toISOString().slice(0, 10);
+          const cycles = Number(url.searchParams.get('cycles') || 6);
+          const insights = await ledger.getSpendingInsights(userId, refDate, scope, { cycles, user });
+          return replyJson(200, insights);
+        }
+
         if (req.method === 'GET' && url.pathname === '/api/transactions') {
           const scope = getRequestScope(url);
           const limit = Number(url.searchParams.get('limit') || 30);
@@ -950,6 +958,74 @@ export function createAppHandler({
           lastDueBillCheckByUser.clear();
           await notifyScope(userId, 'recurring_created', scope);
           return replyJson(201, { rule });
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/goals') {
+          const scope = getRequestScope(url);
+          const goals = await ledger.listSavingsGoals(userId, scope);
+          return replyJson(200, { goals });
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/goals') {
+          const scope = getRequestScope(url);
+          const body = await readJsonBody(req);
+          const goal = await ledger.createSavingsGoal(userId, {
+            name: body.name,
+            targetAmountMinor: Number(body.targetAmountMinor),
+            savedAmountMinor: body.savedAmountMinor !== undefined ? Number(body.savedAmountMinor) : 0,
+            linkedAccountId: body.linkedAccountId || null,
+            targetDate: body.targetDate || null,
+            color: body.color || '#10b981',
+          }, scope);
+          void notifyScope(userId, 'goal_created', scope).catch(() => {});
+          return replyJson(201, { goal });
+        }
+
+        const goalContribMatch = url.pathname.match(/^\/api\/goals\/([^/]+)\/contribute$/);
+        if (req.method === 'POST' && goalContribMatch) {
+          const scope = getRequestScope(url);
+          const goalId = goalContribMatch[1];
+          const body = await readJsonBody(req);
+          try {
+            const result = await ledger.contributeToSavingsGoal(userId, goalId, {
+              amountMinor: Number(body.amountMinor),
+              sourceAccountId: body.sourceAccountId || null,
+              occurredOn: body.occurredOn || new Date().toISOString().slice(0, 10),
+              note: body.note || '',
+            }, scope);
+            void notifyScope(userId, 'goal_contributed', scope).catch(() => {});
+            return replyJson(200, result);
+          } catch (err) {
+            const status = /access denied|not found/i.test(err.message) ? 403 : 400;
+            return replyJson(status, { error: err.message });
+          }
+        }
+
+        const goalMatch = url.pathname.match(/^\/api\/goals\/([^/]+)$/);
+        if (goalMatch && (req.method === 'PATCH' || req.method === 'DELETE')) {
+          const scope = getRequestScope(url);
+          const goalId = goalMatch[1];
+          try {
+            if (req.method === 'DELETE') {
+              const goal = await ledger.updateSavingsGoal(userId, goalId, { isArchived: true }, scope);
+              void notifyScope(userId, 'goal_deleted', scope).catch(() => {});
+              return replyJson(200, { goal });
+            }
+            const body = await readJsonBody(req);
+            const goal = await ledger.updateSavingsGoal(userId, goalId, {
+              ...(body.name !== undefined ? { name: body.name } : {}),
+              ...(body.targetAmountMinor !== undefined ? { targetAmountMinor: Number(body.targetAmountMinor) } : {}),
+              ...(body.savedAmountMinor !== undefined ? { savedAmountMinor: Number(body.savedAmountMinor) } : {}),
+              ...(body.linkedAccountId !== undefined ? { linkedAccountId: body.linkedAccountId } : {}),
+              ...(body.targetDate !== undefined ? { targetDate: body.targetDate } : {}),
+              ...(body.color !== undefined ? { color: body.color } : {}),
+            }, scope);
+            void notifyScope(userId, 'goal_updated', scope).catch(() => {});
+            return replyJson(200, { goal });
+          } catch (err) {
+            const status = /access denied|not found/i.test(err.message) ? 403 : 400;
+            return replyJson(status, { error: err.message });
+          }
         }
 
         if (req.method === 'POST' && url.pathname === '/api/settings') {
@@ -1220,6 +1296,7 @@ export function createAppHandler({
         '/overview',
         '/accounts',
         '/activity',
+        '/insights',
         '/profile',
         '/profile/preferences',
         '/profile/notifications',
