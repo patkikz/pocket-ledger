@@ -2832,7 +2832,7 @@ export function createLedgerDb(dbPath = ':memory:') {
     const latestEnd = windows[windows.length - 1].cycleEnd;
 
     const txRows = db.prepare(`
-      SELECT occurred_on, type, category_id, amount_minor
+      SELECT id, occurred_on, type, category_id, account_id, amount_minor, note
       FROM transactions
       WHERE ${sf.sql}
         AND voided_at IS NULL
@@ -2847,10 +2847,16 @@ export function createLedgerDb(dbPath = ':memory:') {
       WHERE ${sf.sql} AND kind = 'EXPENSE'
     `).all(...sf.params);
 
+    const accounts = db.prepare(`
+      SELECT id, name, type
+      FROM accounts
+      WHERE ${sf.sql}
+    `).all(...sf.params);
+
     return {
       scope: resolved.scope,
       cycleFrequency,
-      ...buildSpendingInsights({ windows, txRows, categories }),
+      ...buildSpendingInsights({ windows, txRows, categories, accounts, referenceDateStr }),
     };
   }
 

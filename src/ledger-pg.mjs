@@ -2774,9 +2774,9 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
     const earliestStart = windows[0].cycleStart;
     const latestEnd = windows[windows.length - 1].cycleEnd;
 
-    const [txRows, categories] = await Promise.all([
+    const [txRows, categories, accounts] = await Promise.all([
       queryAll(`
-        SELECT occurred_on, type, category_id, amount_minor
+        SELECT id, occurred_on, type, category_id, account_id, amount_minor, note
         FROM transactions
         WHERE ${sf.sql}
           AND voided_at IS NULL
@@ -2789,12 +2789,17 @@ export function createPostgresLedger(connectionString, { pool: injectedPool } = 
         FROM categories
         WHERE ${sf.sql} AND kind = 'EXPENSE'
       `, sf.params),
+      queryAll(`
+        SELECT id, name, type
+        FROM accounts
+        WHERE ${sf.sql}
+      `, sf.params),
     ]);
 
     return {
       scope: resolved.scope,
       cycleFrequency,
-      ...buildSpendingInsights({ windows, txRows, categories }),
+      ...buildSpendingInsights({ windows, txRows, categories, accounts, referenceDateStr }),
     };
   }
 

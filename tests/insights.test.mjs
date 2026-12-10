@@ -139,6 +139,24 @@ test('GET /api/insights computes monthly & semi-monthly cycles, category breakdo
   assert.equal(insights.categoryBreakdown[1].name, 'Dining & Coffee');
   assert.equal(insights.categoryBreakdown[1].sharePct, 20);
 
+  // Phase 2: pace, topExpenses, and walletBreakdown
+  assert.equal(insights.pace.totalDays, 30);
+  assert.equal(insights.pace.elapsedDays, 25);
+  assert.equal(insights.pace.remainingDays, 5);
+  assert.equal(insights.pace.dailyBurnMinor, 2000); // 50000 / 25
+  assert.equal(insights.pace.projectedSpentMinor, 60000); // 2000 * 30
+
+  assert.equal(insights.topExpenses.length, 2);
+  assert.equal(insights.topExpenses[0].amountMinor, 50000);
+  assert.equal(insights.topExpenses[0].categoryName, 'Groceries');
+  assert.equal(insights.topExpenses[0].accountName, 'Checking');
+  assert.equal(insights.topExpenses[1].amountMinor, 10000);
+
+  assert.equal(insights.walletBreakdown.length, 1);
+  assert.equal(insights.walletBreakdown[0].name, 'Checking');
+  assert.equal(insights.walletBreakdown[0].netSpentMinor, 50000); // 500 + 100 - 100 refund, transfer excluded
+  assert.equal(insights.walletBreakdown[0].sharePct, 100);
+
   // Switch user to SEMI_MONTHLY and verify 1st-15th / 16th-End bucketing
   ledger.updateUserProfile(userIdA, { budgetCycleFrequency: 'SEMI_MONTHLY' });
   const semiRes = await invokeHandler(handler, {

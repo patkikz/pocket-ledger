@@ -96,7 +96,18 @@ export function buildCycleWindows(referenceDateStr, cycleStartDay, cycleFrequenc
 /**
  * Bucket transactions across cycle windows and summarize latest category breakdown and cycle trends.
  */
-export function buildSpendingInsights({ windows, txRows, categories }) {
+function parseIsoDayMs(isoDate) {
+  const [y, m, d] = String(isoDate).split('-').map(Number);
+  return Date.UTC(y, (m || 1) - 1, d || 1);
+}
+
+export function buildSpendingInsights({
+  windows,
+  txRows,
+  categories,
+  accounts = [],
+  referenceDateStr = null,
+}) {
   const buckets = windows.map((w) => ({
     ...w,
     incomeMinor: 0,
@@ -142,6 +153,60 @@ export function buildSpendingInsights({ windows, txRows, categories }) {
   const latestBucket = buckets[buckets.length - 1];
   const prevBucket = buckets.length >= 2 ? buckets[buckets.length - 2] : null;
   const catById = new Map(categories.map((c) => [c.id, c]));
+  const accById = new Map(accounts.map((a) => [a.id, a]));
+
+  const walletSpend = new Map();
+  const latestExpenses = [];
+  if (latestBucket) {
+    for (const row of txRows) {
+      const date = row.occurred_on;
+      if (date < latestBucket.cycleStart || date > latestBucket.cycleEnd) continue;
+      const amt = Number(row.amount_minor) || 0;
+      if (row.type === 'EXPENSE') {
+        if (row.account_id) {
+          walletSpend.set(row.account_id, (walletSpend.get(row.account_id) || 0) + amt);
+        }
+        if (amt > 0) {
+          const cat = row.category_id ? catById.get(row.category_id) : null;
+          const acc = row.account_id ? accById.get(row.account_id) : null;
+          latestExpenses.push({
+            id: row.id || null,
+            occurredOn: date,
+            amountMinor: amt,
+            note: row.note || '',
+            categoryName: cat ? cat.name : 'Uncategorized',
+            categoryColor: cat?.color || '#6366f1',
+            accountName: acc ? acc.name : '',
+          });
+        }
+      } else if (row.type === 'REFUND' && row.account_id) {
+        walletSpend.set(row.account_id, (walletSpend.get(row.account_id) || 0) - amt);
+      }
+    }
+  }
+
+  latestExpenses.sort((a, b) => b.amountMinor - a.amountMinor || (b.occurredOn > a.occurredOn ? 1 : -1));
+  const topExpenses = latestExpenses.slice(0, 5);
+
+  let positiveWalletTotal = 0;
+  const rawWallets = [];
+  for (const [accId, netSpentMinor] of walletSpend.entries()) {
+    if (netSpentMinor <= 0) continue;
+    const acc = accById.get(accId);
+    if (!acc) continue;
+    positiveWalletTotal += netSpentMinor;
+    rawWallets.push({
+      id: acc.id,
+      name: acc.name,
+      type: acc.type || 'CASH',
+      netSpentMinor,
+    });
+  }
+  rawWallets.sort((a, b) => b.netSpentMinor - a.netSpentMinor);
+  const walletBreakdown = rawWallets.map((w) => ({
+    ...w,
+    sharePct: positiveWalletTotal > 0 ? Math.round((w.netSpentMinor / positiveWalletTotal) * 100) : 0,
+  }));
 
   let positiveCatTotal = 0;
   const rawCats = [];
@@ -175,9 +240,35 @@ export function buildSpendingInsights({ windows, txRows, categories }) {
     : 0;
   const latestCycle = cycles[cycles.length - 1] || { spentMinor: 0, incomeMinor: 0, savingsRatePct: null };
 
+  let pace = null;
+  if (latestBucket) {
+    const startMs = parseIsoDayMs(latestBucket.cycleStart);
+    const endMs = parseIsoDayMs(latestBucket.cycleEnd);
+    const refIso = referenceDateStr || latestBucket.cycleEnd;
+    const rawRefMs = parseIsoDayMs(refIso);
+    const clampedRefMs = Math.max(startMs, Math.min(endMs, rawRefMs));
+    const DAY_MS = 86400000;
+    const totalDays = Math.max(1, Math.round((endMs - startMs) / DAY_MS) + 1);
+    const elapsedDays = Math.max(1, Math.round((clampedRefMs - startMs) / DAY_MS) + 1);
+    const remainingDays = Math.max(0, totalDays - elapsedDays);
+    const dailyBurnMinor = Math.round((latestCycle.spentMinor || 0) / elapsedDays);
+    const projectedSpentMinor = dailyBurnMinor * totalDays;
+    pace = {
+      totalDays,
+      elapsedDays,
+      remainingDays,
+      progressPct: Math.round((elapsedDays / totalDays) * 100),
+      dailyBurnMinor,
+      projectedSpentMinor,
+    };
+  }
+
   return {
     cycles,
     categoryBreakdown,
+    walletBreakdown,
+    topExpenses,
+    pace,
     summary: {
       totalSpentMinor: latestCycle.spentMinor,
       totalIncomeMinor: latestCycle.incomeMinor,
