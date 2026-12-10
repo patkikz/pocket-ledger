@@ -88,6 +88,27 @@ document.querySelectorAll('.nav-tab').forEach((tab) => {
 });
 document.getElementById('brandHomeBtn')?.addEventListener('click', navigateHomeWithSkeleton);
 document.getElementById('brandHomeTitle')?.addEventListener('click', navigateHomeWithSkeleton);
+
+// Facebook-style auto-hide/reveal for mobile floating bottom nav on scroll
+(() => {
+  const mainNav = document.querySelector('.main-nav');
+  if (!mainNav) return;
+  let lastScrollY = window.scrollY || 0;
+  const SCROLL_THRESHOLD = 8;
+
+  window.addEventListener('scroll', () => {
+    const y = window.scrollY || 0;
+    const delta = y - lastScrollY;
+    if (y <= 16) {
+      mainNav.classList.remove('nav-hidden');
+    } else if (delta > SCROLL_THRESHOLD) {
+      mainNav.classList.add('nav-hidden');
+    } else if (delta < -SCROLL_THRESHOLD) {
+      mainNav.classList.remove('nav-hidden');
+    }
+    lastScrollY = y;
+  }, { passive: true });
+})();
 document.getElementById('seeAllActivityBtn').addEventListener('click', navigateHistoryWithSkeleton);
 document.getElementById('prevCycleBtn').addEventListener('click', () => shiftReferenceMonth(-1));
 document.getElementById('nextCycleBtn').addEventListener('click', () => shiftReferenceMonth(1));

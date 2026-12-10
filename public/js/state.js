@@ -127,12 +127,17 @@ export function buildRoutePath(viewName, accountTab = 'preferences') {
 export function switchView(viewName, { push = true, accountTab = state.activeAccountTab } = {}) {
   state.activeView = viewName;
   state.activeAccountTab = accountTab || 'preferences';
-  document.querySelectorAll('.nav-tab').forEach((tab) => {
-    tab.classList.toggle('active', tab.dataset.view === viewName);
+  let activeIdx = 0;
+  document.querySelectorAll('.nav-tab').forEach((tab, idx) => {
+    const isActive = tab.dataset.view === viewName;
+    tab.classList.toggle('active', isActive);
+    if (isActive) activeIdx = idx;
   });
   const mainNav = document.querySelector('.main-nav');
   if (mainNav) {
+    mainNav.style.setProperty('--nav-index', String(activeIdx));
     mainNav.classList.toggle('hidden', viewName === 'profile');
+    mainNav.classList.remove('nav-hidden');
   }
   document.querySelectorAll('.view-section').forEach((sec) => {
     sec.classList.toggle('active', sec.id === `view-${viewName}`);
