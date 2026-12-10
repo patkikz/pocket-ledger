@@ -1012,6 +1012,7 @@ button:disabled {
 
 .insights-stat-pill {
   flex: 1 1 130px;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1023,9 +1024,18 @@ button:disabled {
   font-size: 0.8rem;
 }
 
+.insights-stat-pill strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+
 .insights-stat-label {
   color: var(--text-secondary);
   font-weight: 500;
+  flex-shrink: 0;
 }
 
 .insights-grid {
@@ -1035,6 +1045,7 @@ button:disabled {
 }
 
 .insights-card {
+  min-width: 0;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-card);
@@ -1194,6 +1205,9 @@ button:disabled {
 
 .insights-bars-wrap {
   width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .insights-bars-svg {
@@ -1210,6 +1224,51 @@ button:disabled {
 .insights-axis-label.is-current {
   fill: var(--text-primary);
   font-weight: 700;
+}
+
+@media (max-width: 680px) {
+  #view-insights .section-header {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6rem;
+  }
+
+  .insights-summary-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .insights-stat-pill {
+    flex: none;
+  }
+
+  .insights-stat-pill:last-child {
+    grid-column: 1 / -1;
+  }
+
+  .insights-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .insights-card {
+    padding: 0.85rem;
+  }
+
+  .insights-donut-wrap {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.85rem;
+  }
+
+  .insights-donut-svg-box {
+    width: 148px;
+    height: 148px;
+  }
+
+  .insights-legend {
+    flex: none;
+    width: 100%;
+  }
 }
 
 /* Savings Goals / Sinking Funds */

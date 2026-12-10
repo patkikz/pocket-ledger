@@ -146,13 +146,14 @@ function renderTrendCard(data) {
     ...cycles.flatMap((c) => [c.incomeMinor, Math.max(0, c.spentMinor)])
   );
 
-  const svgWidth = Math.max(340, cycles.length * 48);
+  const svgWidth = Math.max(320, cycles.length * 54);
   const chartTop = 14;
   const chartHeight = 112;
   const chartBottom = chartTop + chartHeight;
   const padX = 12;
   const slotWidth = cycles.length > 0 ? (svgWidth - padX * 2) / cycles.length : svgWidth;
   const barWidth = Math.max(8, Math.min(16, (slotWidth - 10) / 2));
+  const svgMinWidthStyle = cycles.length > 6 ? ` style="min-width:${svgWidth}px;"` : '';
 
   const barsSvg = cycles
     .map((c, idx) => {
@@ -192,13 +193,18 @@ function renderTrendCard(data) {
       </div>
     </div>
     <div class="insights-bars-wrap">
-      <svg viewBox="0 0 ${svgWidth} ${chartBottom + 24}" class="insights-bars-svg" role="img" aria-label="Income versus spending across recent cycles">
+      <svg viewBox="0 0 ${svgWidth} ${chartBottom + 24}" class="insights-bars-svg"${svgMinWidthStyle} role="img" aria-label="Income versus spending across recent cycles">
         <line x1="${padX}" y1="${chartBottom}" x2="${svgWidth - padX}" y2="${chartBottom}" stroke="var(--border-strong)" stroke-width="1" />
         ${avgLineSvg}
         ${barsSvg}
       </svg>
     </div>
   `;
+
+  const barsWrap = card.querySelector('.insights-bars-wrap');
+  if (barsWrap && barsWrap.scrollWidth > barsWrap.clientWidth) {
+    barsWrap.scrollLeft = barsWrap.scrollWidth;
+  }
 }
 
 function renderInsights(data) {
